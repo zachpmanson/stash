@@ -183,7 +183,9 @@ test('native config retains debug identity/bundling and excludes SecureStore fro
   const config=require('../app.json');assert.ok(config.expo.plugins.includes('expo-secure-store'));
   assert.ok(config.expo.plugins.includes('./plugins/debug-variant'));
   const debug=fs.readFileSync(path.join(__dirname,'../plugins/debug-variant/index.js'),'utf8');
-  assert.match(debug,/applicationIdSuffix "\.debug"/);assert.match(debug,/debuggableVariants = \[\]/);
+  assert.match(debug,/applicationIdSuffix\(stashComposePreview \? '\.composepreview' : '\.debug'\)/);
+  assert.match(debug,/manifestPlaceholders\['stashDebugAllowBackup'\] = stashComposePreview \? 'false' : 'true'/);
+  assert.match(debug,/debuggableVariants = \[\]/);
   const nativeRoot=path.join(path.dirname(require.resolve('expo-secure-store/package.json')),'android/src/main/res/xml');
   for(const name of ['secure_store_backup_rules.xml','secure_store_data_extraction_rules.xml']) {
     const rules=fs.readFileSync(path.join(nativeRoot,name),'utf8');assert.match(rules,/<exclude domain="sharedpref" path="SecureStore"\/>/);

@@ -5,10 +5,11 @@ import android.graphics.BitmapFactory
 import android.net.Uri
 import android.view.View
 import android.widget.LinearLayout
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
-import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -21,6 +22,11 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.grid.GridCells
+import androidx.compose.foundation.lazy.grid.GridItemSpan
+import androidx.compose.foundation.lazy.grid.LazyGridState
+import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
+import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.MaterialTheme
@@ -62,16 +68,19 @@ import java.io.IOException
 internal class FolderListView(context: Context, appContext: AppContext) : ExpoView(context, appContext) {
   override val shouldUseAndroidLayout = true
   private val onItemClick by EventDispatcher<Map<String, String>>()
+  private val onItemLongPress by EventDispatcher<Map<String, String>>()
   private val onRefresh by EventDispatcher<Unit>()
 
   var rows by mutableStateOf(emptyList<FolderRow>())
+  var gridMode by mutableStateOf(false)
   var folderName by mutableStateOf("")
   var refreshing by mutableStateOf(false)
   var scrollToTopRequest by mutableStateOf(0)
 
-  // Owned by the native view, not the composition: retain offset if the RN stack
-  // temporarily detaches this view while the item screen is open.
+  // Owned by the native view, not the composition: retain each layout's offset
+  // if the RN stack temporarily detaches this view while another screen is open.
   private val listState = LazyListState()
+  private val gridState = LazyGridState()
   private var handledScrollRequest = 0
   private val content = ComposeView(context).apply {
     id = View.generateViewId()
@@ -86,15 +95,17 @@ internal class FolderListView(context: Context, appContext: AppContext) : ExpoVi
     setContent {
       MaterialTheme(colorScheme = stashColors) {
         val request = scrollToTopRequest
-        LaunchedEffect(request) {
+        val isGrid = gridMode
+        LaunchedEffect(request, isGrid) {
           if (request != handledScrollRequest) {
-            listState.animateScrollToItem(0)
+            if (isGrid) gridState.animateScrollToItem(0) else listState.animateScrollToItem(0)
             handledScrollRequest = request
           }
         }
-        SavedItemsList(
-          rows, folderName, refreshing, listState,
+        SavedItems(
+          rows, folderName, refreshing, isGrid, listState, gridState,
           onOpen = { onItemClick(mapOf("id" to it)) },
+          onOptions = { onItemLongPress(mapOf("id" to it)) },
           onPull = { if (!refreshing) onRefresh(Unit) },
         )
       }
@@ -134,12 +145,15 @@ private val stashColors = darkColorScheme(
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-private fun SavedItemsList(
+private fun SavedItems(
   rows: List<FolderRow>,
   folderName: String,
   refreshing: Boolean,
-  state: LazyListState,
+  isGrid: Boolean,
+  listState: LazyListState,
+  gridState: LazyGridState,
   onOpen: (String) -> Unit,
+  onOptions: (String) -> Unit,
   onPull: () -> Unit,
 ) {
   PullToRefreshBox(
@@ -147,48 +161,78 @@ private fun SavedItemsList(
     onRefresh = onPull,
     modifier = Modifier.fillMaxSize().background(stashColors.background),
   ) {
-    LazyColumn(
-      state = state,
-      modifier = Modifier.fillMaxSize().semantics {
-        if (!refreshing) {
-          customActions = listOf(CustomAccessibilityAction("Refresh saved items") { onPull(); true })
-        }
-      },
-      // Leave the final row above the existing RN add button.
-      contentPadding = PaddingValues(start = 8.dp, end = 8.dp, top = 8.dp, bottom = 88.dp),
-      verticalArrangement = Arrangement.spacedBy(8.dp),
-    ) {
-      if (rows.isEmpty()) {
-        item {
-          Column(
-            Modifier.fillMaxWidth().padding(top = 80.dp, start = 24.dp, end = 24.dp),
-            horizontalAlignment = Alignment.CenterHorizontally,
-            verticalArrangement = Arrangement.spacedBy(8.dp),
-          ) {
-            Text("Nothing here yet", color = stashColors.onSurface, style = MaterialTheme.typography.titleMedium)
-            Text(
-              "Share something to $folderName from any app.", color = stashColors.onSurfaceVariant,
-              textAlign = TextAlign.Center,
-            )
-          }
-        }
+    val collectionModifier = Modifier.fillMaxSize().semantics {
+      if (!refreshing) {
+        customActions = listOf(CustomAccessibilityAction("Refresh saved items") { onPull(); true })
       }
-      items(rows, key = { it.id }) { row ->
-        val shape = RoundedCornerShape(16.dp)
-        Column(
-          Modifier.fillMaxWidth().heightIn(min = 48.dp).clip(shape)
-            .background(stashColors.surface).border(1.dp, stashColors.outlineVariant, shape)
-            .clickable(role = Role.Button) { onOpen(row.id) },
-        ) {
-          row.thumbnailUri?.let { uri -> key(uri) { LocalThumbnail(uri) } }
-          Column(Modifier.padding(horizontal = 12.dp, vertical = 8.dp)) {
-            Text(row.title, color = stashColors.onSurface, style = MaterialTheme.typography.titleSmall,
-              maxLines = 2, overflow = TextOverflow.Ellipsis)
-            Text(row.subtitle, color = stashColors.onSurfaceVariant, style = MaterialTheme.typography.bodySmall,
-              maxLines = 1, overflow = TextOverflow.Ellipsis)
-          }
+    }
+    // Leave the final row above the existing RN add button.
+    val padding = PaddingValues(start = 8.dp, end = 8.dp, top = 8.dp, bottom = 88.dp)
+    val spacing = Arrangement.spacedBy(8.dp)
+    if (isGrid) {
+      LazyVerticalGrid(
+        columns = GridCells.Fixed(2),
+        state = gridState,
+        modifier = collectionModifier,
+        contentPadding = padding,
+        verticalArrangement = spacing,
+        horizontalArrangement = spacing,
+      ) {
+        if (rows.isEmpty()) {
+          item(span = { GridItemSpan(maxLineSpan) }) { EmptyFolder(folderName) }
         }
+        items(rows, key = { it.id }) { row -> SavedItemCard(row, onOpen, onOptions) }
       }
+    } else {
+      LazyColumn(
+        state = listState,
+        modifier = collectionModifier,
+        contentPadding = padding,
+        verticalArrangement = spacing,
+      ) {
+        if (rows.isEmpty()) item { EmptyFolder(folderName) }
+        items(rows, key = { it.id }) { row -> SavedItemCard(row, onOpen, onOptions) }
+      }
+    }
+  }
+}
+
+@Composable
+private fun EmptyFolder(folderName: String) {
+  Column(
+    Modifier.fillMaxWidth().padding(top = 80.dp, start = 24.dp, end = 24.dp),
+    horizontalAlignment = Alignment.CenterHorizontally,
+    verticalArrangement = Arrangement.spacedBy(8.dp),
+  ) {
+    Text("Nothing here yet", color = stashColors.onSurface, style = MaterialTheme.typography.titleMedium)
+    Text(
+      "Share something to $folderName from any app.", color = stashColors.onSurfaceVariant,
+      textAlign = TextAlign.Center,
+    )
+  }
+}
+
+@OptIn(ExperimentalFoundationApi::class)
+@Composable
+private fun SavedItemCard(row: FolderRow, onOpen: (String) -> Unit, onOptions: (String) -> Unit) {
+  val shape = RoundedCornerShape(16.dp)
+  Column(
+    Modifier.fillMaxWidth().heightIn(min = 48.dp).clip(shape)
+      .background(stashColors.surface).border(1.dp, stashColors.outlineVariant, shape)
+      .combinedClickable(
+        role = Role.Button,
+        onClickLabel = "Open item",
+        onLongClickLabel = "Item options",
+        onClick = { onOpen(row.id) },
+        onLongClick = { onOptions(row.id) },
+      ),
+  ) {
+    row.thumbnailUri?.let { uri -> key(uri) { LocalThumbnail(uri) } }
+    Column(Modifier.padding(horizontal = 12.dp, vertical = 8.dp)) {
+      Text(row.title, color = stashColors.onSurface, style = MaterialTheme.typography.titleSmall,
+        maxLines = 2, overflow = TextOverflow.Ellipsis)
+      Text(row.subtitle, color = stashColors.onSurfaceVariant, style = MaterialTheme.typography.bodySmall,
+        maxLines = 1, overflow = TextOverflow.Ellipsis)
     }
   }
 }

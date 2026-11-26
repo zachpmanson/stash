@@ -19,10 +19,11 @@ class StashComposeFolderListModule : Module() {
 
     View(FolderListView::class) {
       Prop("rows") { view: FolderListView, value: List<FolderRow> -> view.rows = value }
+      Prop("mode") { view: FolderListView, value: String -> view.gridMode = value == "grid" }
       Prop("folderName") { view: FolderListView, value: String -> view.folderName = value }
       Prop("refreshing") { view: FolderListView, value: Boolean -> view.refreshing = value }
       Prop("scrollToTopRequest") { view: FolderListView, value: Int -> view.scrollToTopRequest = value }
-      Events("onItemClick", "onRefresh")
+      Events("onItemClick", "onItemLongPress", "onRefresh")
       OnViewDestroys { view: FolderListView -> view.dispose() }
     }
   }

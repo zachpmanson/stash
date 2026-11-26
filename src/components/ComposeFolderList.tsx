@@ -1,7 +1,7 @@
 import { requireNativeView, requireOptionalNativeModule } from "expo";
 import React, { useMemo } from "react";
 import { Platform, type NativeSyntheticEvent, type ViewProps } from "react-native";
-import type { StashItem } from "../types";
+import type { FolderLayout, StashItem } from "../types";
 
 const MODULE_NAME = "StashComposeFolderList";
 
@@ -14,10 +14,12 @@ type FolderRow = {
 
 type NativeProps = ViewProps & {
   rows: FolderRow[];
+  mode: FolderLayout;
   folderName: string;
   refreshing: boolean;
   scrollToTopRequest: number;
   onItemClick: (event: NativeSyntheticEvent<{ id: string }>) => void;
+  onItemLongPress: (event: NativeSyntheticEvent<{ id: string }>) => void;
   onRefresh: () => void;
 };
 
@@ -62,12 +64,13 @@ function toRows(items: StashItem[]): FolderRow[] {
   });
 }
 
-type Props = Pick<NativeProps, "folderName" | "refreshing" | "scrollToTopRequest" | "onRefresh"> & {
+type Props = Pick<NativeProps, "mode" | "folderName" | "refreshing" | "scrollToTopRequest" | "onRefresh"> & {
   items: StashItem[];
   onOpenItem: (id: string) => void;
+  onItemOptions: (id: string) => void;
 };
 
-export default function ComposeFolderList({ items, onOpenItem, ...props }: Props) {
+export default function ComposeFolderList({ items, onOpenItem, onItemOptions, ...props }: Props) {
   const rows = useMemo(() => toRows(items), [items]);
   if (!NativeList) return null;
   return (
@@ -75,9 +78,8 @@ export default function ComposeFolderList({ items, onOpenItem, ...props }: Props
       style={{ flex: 1 }}
       {...props}
       rows={rows}
-      onItemClick={({ nativeEvent: { id } }) => {
-        if (items.some((item) => item.id === id)) onOpenItem(id);
-      }}
+      onItemClick={({ nativeEvent: { id } }) => onOpenItem(id)}
+      onItemLongPress={({ nativeEvent: { id } }) => onItemOptions(id)}
     />
   );
 }

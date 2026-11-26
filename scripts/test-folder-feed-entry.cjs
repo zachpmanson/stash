@@ -19,8 +19,9 @@ const deferred = () => { let resolve, reject; const promise = new Promise((res, 
 async function harness(t, { initial = { phase: 'stopped' }, dev = false, optIn = false, platform = 'android', edit = false,
   layout = 'grid', composeEnabled, savedItems = [{ id: 'item', lat: 1, lng: 2 }],
 } = {}) {
-  let status = initial, folderId = 'folder-a', subscriptions = 0, unsubscribed = 0, renderer, pendingItems;
-  const nativeCalls = [];
+  let status = initial, folderId = 'folder-a', focused = true, subscriptions = 0, unsubscribed = 0, renderer, pendingItems;
+  let dbItems = savedItems, dbLayout = layout;
+  const nativeCalls = [], itemReads = [];
   const listeners = new Set(), nav = [], requests = [], reads = [], scroll = [], writes = [], modals = [], modules = new Map();
   const PaperMenu = ({ visible, anchor, onDismiss, children }) => React.createElement('PaperMenu', { visible, onDismiss }, anchor, visible ? children : null);
   PaperMenu.Item = props => React.createElement('PaperMenuItem', props, props.title);
@@ -42,7 +43,7 @@ async function harness(t, { initial = { phase: 'stopped' }, dev = false, optIn =
       Stack: { Screen: ({ options }) => React.createElement('StackHeader', { onTitlePress: options?.headerTitle?.().props.onPress }, options?.headerRight?.() ?? null) },
       useLocalSearchParams: () => ({ id: folderId, folderName: 'Synthetic folder', folderIcon: 'F' }),
       useRouter: () => ({ push: route => nav.push(route), back: () => nav.push('back') }),
-      useFocusEffect: callback => React.useEffect(callback, [callback]),
+      useFocusEffect: callback => React.useEffect(() => focused ? callback() : undefined, [callback, focused]),
     },
     'react-native-safe-area-context': { useSafeAreaInsets: () => ({ bottom: 0, top: 0 }) },
     '@expo/vector-icons': { MaterialIcons: 'MaterialIcons' },
@@ -50,10 +51,13 @@ async function harness(t, { initial = { phase: 'stopped' }, dev = false, optIn =
     'react-native-paper': { Menu: PaperMenu },
     'unicode-segmenter/grapheme': { countGraphemes: x => x.length },
     '../db/folders': {
-      getFolderById: async id => { reads.push(id); return { id, layout }; },
+      getFolderById: async id => { reads.push(id); return { id, layout: dbLayout }; },
       ...Object.fromEntries(['archiveFolder', 'updateFolderName', 'updateFolderIcon', 'updateFolderLayout'].map(x => [x, async (...args) => writes.push([x, ...args])])),
     },
-    '../db/items': { getItemsInFolder: async () => pendingItems ? pendingItems.promise : savedItems, archiveItem: async () => assert.fail('unexpected mutation') },
+    '../db/items': {
+      getItemsInFolder: async id => { itemReads.push(id); return pendingItems ? pendingItems.promise : dbItems; },
+      archiveItem: async id => { writes.push(['archiveItem', id]); dbItems = dbItems.filter(item => item.id !== id); },
+    },
     'src/state/modalState': { showModal: config => modals.push(config) },
     'src/state/scrollTopState': { useScrollTopState: selector => selector({ setHandler: setScroll }) },
     '../state/scrollTopState': { triggerScrollToTop: () => scroll.at(-1)?.() },
@@ -97,6 +101,7 @@ async function harness(t, { initial = { phase: 'stopped' }, dev = false, optIn =
   const Folder = load(`src/screens/${edit ? 'EditFolderScreen' : 'FolderScreen'}.tsx`).default;
   const Feed = load('src/screens/FolderFeedScreen.tsx').default;
   const tree = page => React.createElement(page === 'feed' ? Feed : Folder);
+  const nativeList = () => renderer.root.findByType('ComposeFolderNativeList');
   await act(async () => { renderer = create(tree()); });
   t.after(async () => { if (renderer) await act(() => { renderer.unmount(); renderer = null; }); });
   const publish = async next => { status = next; await act(async () => { for (const fn of [...listeners]) fn(next); }); };
@@ -112,14 +117,22 @@ async function harness(t, { initial = { phase: 'stopped' }, dev = false, optIn =
   const select = async title => { await openMenu(); const entry = renderer.root.findAllByType('PaperMenuItem').find(x => x.props.title === title); assert.ok(entry); await act(async () => entry.props.onPress()); };
   const click = () => select('Atom feed');
   return {
-    nav, requests, reads, scroll, writes, modals, text, links, click, publish, openMenu, select, nativeCalls,
-    list: () => renderer.root.findByType('ComposeFolderNativeList').props,
+    nav, requests, reads, itemReads, scroll, writes, modals, text, links, click, publish, openMenu, select, nativeCalls,
+    nativeList,
+    list: () => nativeList().props,
     rnList: () => renderer.root.findByType('src/components/ItemGrid').props,
+    setDbItems: items => { dbItems = items; },
+    setDbLayout: layout => { dbLayout = layout; },
+    focus: async value => { focused = value; await act(async () => renderer.update(tree())); },
+    add: async mode => {
+      await act(async () => renderer.root.findByType('src/components/AddItemFAB').props.onSelect(mode));
+      return renderer.root.findByType('src/components/AddItemModal').props;
+    },
     startListRefresh: async () => {
       pendingItems = deferred();
-      await act(async () => { renderer.root.findByType('ComposeFolderNativeList').props.onRefresh({ nativeEvent: {} }); });
+      await act(async () => { nativeList().props.onRefresh({ nativeEvent: {} }); });
     },
-    finishListRefresh: async items => { await act(async () => pendingItems.resolve(items)); pendingItems = undefined; },
+    finishListRefresh: async items => { dbItems = items; await act(async () => pendingItems.resolve(items)); pendingItems = undefined; },
     failListRefresh: async message => { await act(async () => pendingItems.reject(new Error(message))); pendingItems = undefined; },
     scrollToTop: async () => {
       const header = renderer.root.findByType('StackHeader');
@@ -281,25 +294,27 @@ for (const config of [
   { composeEnabled: false, dev: false, platform: 'android' },
   { composeEnabled: true, dev: true, platform: 'ios' },
   { composeEnabled: true, dev: true, platform: 'web' },
-]) test(`FolderScreen keeps RN list without eligible native opt-in (${JSON.stringify(config)})`, async t => {
+]) test(`FolderScreen keeps both RN layouts without eligible native opt-in (${JSON.stringify(config)})`, async t => {
   const h = await harness(t, { ...config, layout: 'list' });
   assert.equal(h.rnList().numColumns, 1);
+  assert.doesNotMatch(h.text(), /ComposeFolderNativeList/);
+  h.setDbLayout('grid');
+  await h.focus(false);
+  await h.focus(true);
+  assert.equal(h.rnList().numColumns, 2);
   assert.doesNotMatch(h.text(), /ComposeFolderNativeList/);
   assert.deepEqual(h.nativeCalls, config.platform === 'android' ? [['module', 'StashComposeFolderList']] : []);
 });
 
-test('Composed folder pilot uses only list layout, even with a bundled non-dev JS build', async t => {
-  const grid = await harness(t, { composeEnabled: true });
-  assert.equal(grid.rnList().numColumns, 2);
-  assert.doesNotMatch(grid.text(), /ComposeFolderNativeList/);
-
-  const h = await harness(t, { composeEnabled: true, dev: false, layout: 'list', savedItems: [
+for (const layout of ['list', 'grid']) test(`Opted-in ${layout} uses the shared native view even with a bundled non-dev JS build`, async t => {
+  const h = await harness(t, { composeEnabled: true, dev: false, layout, savedItems: [
     { id: 'z', type: 'url', uri: 'https://www.example.invalid/path', title: 'Read this',
       article_html: 'not sent to native', thumbnail_path: 'https://example.invalid/thumb.jpg', lat: 1, lng: 2 },
     { id: 'a', type: 'image', uri: 'file:///original', thumbnail_path: 'file:///app/stash/thumb.jpg' },
     { id: 't', type: 'text', uri: 'S'.repeat(5000), thumbnail_path: 'file:///app/irrelevant.jpg' },
   ] });
   assert.deepEqual(h.nativeCalls, [['module', 'StashComposeFolderList'], ['view', 'StashComposeFolderList']]);
+  assert.equal(h.list().mode, layout);
   assert.doesNotMatch(h.text(), /ItemGrid|article_html|https:\/\/|file:\/\/\/original|irrelevant/);
   assert.deepEqual(JSON.parse(JSON.stringify(h.list().rows)), [
     { id: 'z', title: 'Read this', subtitle: 'example.invalid', thumbnailUri: null },
@@ -310,7 +325,6 @@ test('Composed folder pilot uses only list layout, even with a bundled non-dev J
   h.list().onItemClick({ nativeEvent: { id: 'stale' } });
   h.list().onItemClick({ nativeEvent: { id: 'a' } });
   assert.deepEqual(JSON.parse(JSON.stringify(h.nav)), [{ pathname: '/item/[id]', params: { id: 'a' } }]);
-  assert.equal(h.list().onLongPress, undefined);
   assert.deepEqual(h.writes, []);
   assert.deepEqual(h.modals, []);
 
@@ -335,6 +349,97 @@ test('Composed folder pilot uses only list layout, even with a bundled non-dev J
   await h.scrollToTop();
   await h.toggleMap();
   assert.equal(h.list().scrollToTopRequest, 1);
+  const add = await h.add('text');
+  assert.equal(add.visible, true);
+  assert.equal(add.mode, 'text');
+  assert.equal(add.initialFolderId, 'folder-a');
+  h.setDbItems([{ id: 'added', type: 'text', uri: 'New note' }, { id: 'map-item', type: 'file' }]);
+  await act(async () => add.onSaved());
+  assert.deepEqual(Array.from(h.list().rows, row => row.id), ['added', 'map-item']);
   await h.unmount();
   assert.equal(h.scroll.at(-1), null);
+});
+
+for (const config of [
+  { composeEnabled: true, layout: 'list' },
+  { composeEnabled: true, layout: 'grid' },
+  { composeEnabled: false, layout: 'grid' },
+]) test(`Folder Item options shares RN Cancel, Move and Archive for ${JSON.stringify(config)}`, async t => {
+  const a = { id: 'a', type: 'text', uri: 'note' }, b = { id: 'b', type: 'file' };
+  const h = await harness(t, { ...config, savedItems: [b, a] });
+  const longPress = item => config.composeEnabled
+    ? h.list().onItemLongPress({ nativeEvent: { id: item.id } })
+    : h.rnList().onLongPress(item);
+  const options = () => {
+    const modal = h.modals.at(-1);
+    assert.equal(modal.title, 'Item options');
+    assert.deepEqual(Array.from(modal.buttons, ({ text, style }) => [text, style]), [
+      ['Cancel', 'cancel'], ['Move...', undefined], ['Archive', 'destructive'],
+    ]);
+    return modal.buttons;
+  };
+  longPress(a);
+  await act(async () => options()[0].onPress?.());
+  assert.deepEqual(h.nav, []);
+  assert.deepEqual(h.writes, []);
+  longPress(a);
+  await act(async () => options()[1].onPress());
+  assert.deepEqual(JSON.parse(JSON.stringify(h.nav)), [{ pathname: '/move-item/[id]', params: { id: 'a' } }]);
+  assert.deepEqual(h.writes, []);
+  longPress(b);
+  assert.deepEqual(h.writes, [], 'long press itself is non-mutating');
+  await act(async () => options()[2].onPress());
+  assert.deepEqual(h.writes, [['archiveItem', 'b']]);
+  assert.deepEqual(h.itemReads, ['folder-a', 'folder-a']);
+  assert.deepEqual(Array.from(config.composeEnabled ? h.list().rows : h.rnList().items, row => row.id), ['a']);
+});
+
+test('Queued native row events and Item options actions ignore removed IDs and previous folders', async t => {
+  const item = { id: 'a', type: 'file' };
+  const h = await harness(t, { composeEnabled: true, savedItems: [item] });
+  const event = { nativeEvent: { id: item.id } };
+  const { onItemClick, onItemLongPress } = h.list();
+  h.list().onItemLongPress({ nativeEvent: { id: 'unknown' } });
+  assert.deepEqual(h.modals, []);
+  onItemLongPress(event);
+  const [, move, archive] = h.modals[0].buttons;
+  await h.startListRefresh();
+  await h.finishListRefresh([]);
+  onItemLongPress(event);
+  onItemClick(event);
+  await act(async () => { move.onPress(); await archive.onPress(); });
+  assert.equal(h.modals.length, 1);
+  assert.deepEqual(h.nav, []);
+  assert.deepEqual(h.writes, []);
+
+  h.setDbItems([item]); // Same ID can be present in another folder.
+  await h.folder('folder-b');
+  assert.equal(h.list().rows[0].id, item.id);
+  onItemLongPress(event);
+  onItemClick(event);
+  await act(async () => { move.onPress(); await archive.onPress(); });
+  assert.equal(h.modals.length, 1);
+  assert.deepEqual(h.nav, []);
+  assert.deepEqual(h.writes, []);
+});
+
+for (const layout of ['list', 'grid']) test(`Folder ${layout} focus readback updates items without replacing the native host`, async t => {
+  const h = await harness(t, { composeEnabled: true, layout, savedItems: [{ id: 'saved', type: 'url', title: 'Before' }] });
+  const host = h.nativeList();
+  await h.scrollToTop();
+  h.list().onItemClick({ nativeEvent: { id: 'saved' } });
+  assert.equal(h.nav.at(-1).pathname, '/item/[id]');
+  await h.focus(false);
+  h.setDbItems([{ id: 'saved', type: 'url', title: 'After' }]);
+  await h.focus(true);
+  assert.deepEqual(h.itemReads, ['folder-a', 'folder-a']);
+  assert.equal(h.nativeList(), host);
+  assert.equal(h.list().rows[0].title, 'After');
+  assert.equal(h.list().scrollToTopRequest, 1, 'return does not request a scroll reset');
+
+  await h.focus(false);
+  h.setDbLayout(layout === 'grid' ? 'list' : 'grid');
+  await h.focus(true);
+  assert.equal(h.nativeList(), host, 'layout edit changes only a prop on the same host');
+  assert.equal(h.list().mode, layout === 'grid' ? 'list' : 'grid');
 });

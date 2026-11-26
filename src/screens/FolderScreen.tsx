@@ -1,8 +1,7 @@
 import { MaterialIcons } from "@expo/vector-icons";
 import { useFocusEffect, useLocalSearchParams, useRouter } from "expo-router";
-import React, { useCallback, useEffect, useRef, useState } from "react";
-import { FlatList, StyleSheet, useWindowDimensions } from "react-native";
-import { useSafeAreaInsets } from "react-native-safe-area-context";
+import React, { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
+import { FlatList } from "react-native";
 import ItemGrid from "src/components/ItemGrid";
 import ComposeFolderList, { COMPOSE_FOLDER_LIST_ENABLED } from "src/components/ComposeFolderList";
 import FolderMap from "src/components/FolderMap";
@@ -18,8 +17,11 @@ import { archiveItem, getItemsInFolder } from "../db/items";
 import { subscribeStashSyncStatus, type StashSyncStatus } from "../db/syncClient";
 import { STASH_SYNC_DEV_TOOLS } from "../utils/syncBuildGate";
 import { runUiAction } from "../utils/uiAction";
-import { Colors, Spacing, Typography } from "../theme";
+import { Colors } from "../theme";
 import { FolderLayout, StashItem } from "../types";
+
+const EMPTY_ITEMS: StashItem[] = [];
+type FolderItems = { folderId: string; items: StashItem[] };
 
 export default function FolderScreen() {
   const {
@@ -28,12 +30,20 @@ export default function FolderScreen() {
     folderIcon,
   } = useLocalSearchParams<{ id: string; folderName: string; folderIcon?: string }>();
   const router = useRouter();
-  const [items, setItems] = useState<StashItem[]>([]);
-  const [layout, setLayout] = useState<FolderLayout>("grid");
+  const [loadedItems, setLoadedItems] = useState<FolderItems>();
+  const items = loadedItems && loadedItems.folderId === folderId ? loadedItems.items : EMPTY_ITEMS;
+  const currentItems = useRef<FolderItems | null>(null);
+  useLayoutEffect(() => {
+    currentItems.current = { folderId, items };
+    return () => { currentItems.current = null; };
+  }, [folderId, items]);
+
+  const [loadedLayout, setLoadedLayout] = useState<{ folderId: string; layout: FolderLayout }>();
+  const layout = loadedLayout && loadedLayout.folderId === folderId ? loadedLayout.layout : "grid";
   const [showMap, setShowMap] = useState(false);
   const [refreshing, setRefreshing] = useState(false);
   const [scrollToTopRequest, setScrollToTopRequest] = useState(0);
-  const showComposeList = COMPOSE_FOLDER_LIST_ENABLED && layout === "list" && !showMap;
+  const showCompose = COMPOSE_FOLDER_LIST_ENABLED && !showMap;
   const [addItemMode, setAddItemMode] = useState<AddItemMode | null>(null);
   const [sync, setSync] = useState<StashSyncStatus | null>(null);
 
@@ -47,34 +57,34 @@ export default function FolderScreen() {
   const showFeed = STASH_SYNC_DEV_TOOLS && !!sync?.account &&
     (sync.phase === "synced" || sync.phase === "syncing" || sync.phase === "error") &&
     !sync.disconnecting && !sync.restartRequired && !sync.authenticationRequired;
-  const insets = useSafeAreaInsets();
-  const { width } = useWindowDimensions();
   const listRef = useRef<FlatList>(null);
   const setScrollTopHandler = useScrollTopState((s) => s.setHandler);
 
   const loadItems = useCallback(async () => {
     const data = await getItemsInFolder(folderId);
-    setItems(data);
+    if (currentItems.current?.folderId === folderId) setLoadedItems({ folderId, items: data });
   }, [folderId]);
 
   const hasGpsItems = items.some((i) => i.lat != null && i.lng != null);
 
   useFocusEffect(
     useCallback(() => {
-      loadItems();
+      let active = true;
       getFolderById(folderId).then((f) => {
-        if (f?.layout) setLayout(f.layout);
+        if (active) setLoadedLayout({ folderId, layout: f?.layout ?? "grid" });
       });
+      loadItems();
+      return () => { active = false; };
     }, [loadItems, folderId]),
   );
 
   useFocusEffect(
     useCallback(() => {
-      setScrollTopHandler(showComposeList
+      setScrollTopHandler(showCompose
         ? () => setScrollToTopRequest((request) => request + 1)
         : () => listRef.current?.scrollToOffset({ offset: 0, animated: true }));
       return () => setScrollTopHandler(null);
-    }, [setScrollTopHandler, showComposeList]),
+    }, [setScrollTopHandler, showCompose]),
   );
 
   const onRefresh = useCallback(() => runUiAction(async () => {
@@ -86,32 +96,42 @@ export default function FolderScreen() {
     }
   }), [loadItems]);
 
+  // Queued native events and modal actions may outlive the displayed rows.
+  const hasItem = useCallback((id: string) => {
+    const snapshot = currentItems.current;
+    return snapshot !== null && snapshot.folderId === folderId && snapshot.items.some((item) => item.id === id);
+  }, [folderId]);
+
   const handleOpenItem = useCallback((id: string) => {
-    router.push({ pathname: "/item/[id]", params: { id } });
-  }, [router]);
+    if (hasItem(id)) router.push({ pathname: "/item/[id]", params: { id } });
+  }, [hasItem, router]);
 
   const handleLongPress = useCallback(
-    (item: StashItem) => {
+    (id: string) => {
+      if (!hasItem(id)) return;
       showModal({
         title: "Item options",
         buttons: [
           { text: "Cancel", style: "cancel" },
           {
             text: "Move...",
-            onPress: () => router.push({ pathname: "/move-item/[id]", params: { id: item.id } }),
+            onPress: () => {
+              if (hasItem(id)) router.push({ pathname: "/move-item/[id]", params: { id } });
+            },
           },
           {
             text: "Archive",
             style: "destructive",
             onPress: async () => {
-              await archiveItem(item.id);
+              if (!hasItem(id)) return;
+              await archiveItem(id);
               await loadItems();
             },
           },
         ],
       });
     },
-    [router, loadItems],
+    [hasItem, router, loadItems],
   );
 
   const handleEdit = useCallback(() => {
@@ -169,12 +189,14 @@ export default function FolderScreen() {
     >
       {showMap ? (
         <FolderMap items={items} folderName={folderName} />
-      ) : showComposeList ? (
+      ) : showCompose ? (
         <ComposeFolderList
           key={folderId}
+          mode={layout}
           items={items}
           folderName={folderName ?? "this folder"}
           onOpenItem={handleOpenItem}
+          onItemOptions={handleLongPress}
           onRefresh={onRefresh}
           refreshing={refreshing}
           scrollToTopRequest={scrollToTopRequest}
@@ -184,7 +206,7 @@ export default function FolderScreen() {
           ref={listRef}
           items={items}
           onPress={(item) => handleOpenItem(item.id)}
-          onLongPress={(item) => handleLongPress(item)}
+          onLongPress={(item) => handleLongPress(item.id)}
           onRefresh={onRefresh}
           refreshing={refreshing}
           folderName={folderName}
@@ -202,29 +224,3 @@ export default function FolderScreen() {
     </Screen>
   );
 }
-
-const styles = StyleSheet.create({
-  container: {
-    flex: 1,
-    backgroundColor: Colors.bg,
-  },
-  grid: {
-    paddingHorizontal: Spacing.sm,
-    paddingTop: Spacing.sm,
-  },
-  empty: {
-    flex: 1,
-    alignItems: "center",
-    justifyContent: "center",
-    paddingTop: 80,
-    paddingHorizontal: Spacing.xl,
-  },
-  emptyIcon: { fontSize: 56, marginBottom: Spacing.md },
-  emptyTitle: { ...Typography.subheading, marginBottom: Spacing.sm },
-  emptyBody: {
-    ...Typography.body,
-    color: Colors.textSecondary,
-    textAlign: "center",
-    lineHeight: 22,
-  },
-});

@@ -16,7 +16,7 @@ function harness({ dev = false, optIn = false, platform = 'android', effects = f
     memo: component => component,
     useState: initial => { const i = cursor++; if (!(i in states)) states[i] = initial; return [states[i], value => { states[i] = typeof value === 'function' ? value(states[i]) : value; }]; },
     useRef: value => ({ current: refCursor < refs.length ? refs[refCursor++] : value }),
-    useCallback: fn => fn, useMemo: fn => fn(), useEffect(fn, deps) {
+    useCallback: fn => fn, useMemo: fn => fn(), useLayoutEffect: fn => fn(), useEffect(fn, deps) {
       const i = effectCursor++;
       if (effects && (!effectSlots[i] || deps?.some((value, j) => value !== effectSlots[i][j]))) {
         effectSlots[i] = deps; pendingEffects.push(() => { cleanups[i]?.(); cleanups[i] = fn(); });
@@ -128,7 +128,7 @@ for (const target of ['folder','folder-item','item']) test(`actual ${target} arc
     const archive = nodes(tree).find(n => n.props?.children?.some(c => c?.props?.name === 'archive'));
     archive.props.onPress();
   } else {
-    const tree = h.render('src/screens/FolderScreen.tsx');
+    const tree = h.render('src/screens/FolderScreen.tsx', [{ folderId: 'id', items: [{ id: 'id' }] }]);
     if (target === 'folder-item') nodes(tree).find(n => n.props?.onLongPress).props.onLongPress({id:'id'});
     else nodes(tree).find(n => n.type === '../components/OverflowMenu').props.items.find(item => item.title === 'Archive').onPress();
   }
