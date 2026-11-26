@@ -43,6 +43,7 @@ import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.ComposeView
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.ViewCompositionStrategy
 import androidx.compose.ui.semantics.CustomAccessibilityAction
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.customActions
@@ -74,6 +75,14 @@ internal class FolderListView(context: Context, appContext: AppContext) : ExpoVi
   private var handledScrollRequest = 0
   private val content = ComposeView(context).apply {
     id = View.generateViewId()
+    setViewCompositionStrategy(ViewCompositionStrategy.DisposeOnViewTreeLifecycleDestroyed)
+    // Like ExpoComposeView, reset on the Compose host's attachment: native-stack
+    // can reuse this view under a new Fragment view tree after the previous
+    // lifecycle owner disposed its composition. Keep the scroll state above.
+    addOnAttachStateChangeListener(object : View.OnAttachStateChangeListener {
+      override fun onViewAttachedToWindow(view: View) = disposeComposition()
+      override fun onViewDetachedFromWindow(view: View) = Unit
+    })
     setContent {
       MaterialTheme(colorScheme = stashColors) {
         val request = scrollToTopRequest
