@@ -1,0 +1,42 @@
+buildscript {
+  repositories {
+    mavenCentral()
+  }
+  dependencies {
+    if (project.providers.gradleProperty('stashComposeFolderList').orNull == 'true') {
+      // Use the Expo root project's Kotlin version, like expo-modules-core does.
+      classpath("org.jetbrains.kotlin.plugin.compose:org.jetbrains.kotlin.plugin.compose.gradle.plugin:${kotlinVersion}")
+    }
+  }
+}
+
+apply plugin: 'com.android.library'
+apply plugin: 'expo-module-gradle-plugin'
+
+def pilot = providers.gradleProperty('stashComposeFolderList').orNull == 'true'
+if (pilot) {
+  apply plugin: 'org.jetbrains.kotlin.plugin.compose'
+}
+
+expoModule {
+  canBePublished false
+}
+
+android {
+  namespace 'expo.modules.stashfolderlist'
+  buildFeatures {
+    compose pilot
+  }
+  sourceSets {
+    debug.java.srcDir(pilot ? 'src/pilot/java' : 'src/disabled/java')
+    release.java.srcDir('src/disabled/java')
+  }
+}
+
+dependencies {
+  if (pilot) {
+    debugImplementation 'androidx.compose.material3:material3:1.3.2'
+    // Needed on the compile classpath for ExpoView and its event bridge.
+    debugCompileOnly 'com.facebook.react:react-android'
+  }
+}

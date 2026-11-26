@@ -39,4 +39,6 @@ yarn-error.*
 *.tsbuildinfo
 
 android/
+!/modules/stash-compose-folder-list/android/
+/modules/stash-compose-folder-list/android/build/
 ios/

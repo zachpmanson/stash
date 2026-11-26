@@ -4,6 +4,7 @@ import React, { useCallback, useEffect, useRef, useState } from "react";
 import { FlatList, StyleSheet, useWindowDimensions } from "react-native";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 import ItemGrid from "src/components/ItemGrid";
+import ComposeFolderList, { COMPOSE_FOLDER_LIST_ENABLED } from "src/components/ComposeFolderList";
 import FolderMap from "src/components/FolderMap";
 import AddItemFAB, { AddItemMode } from "src/components/AddItemFAB";
 import AddItemModal from "src/components/AddItemModal";
@@ -16,6 +17,7 @@ import { archiveFolder, getFolderById } from "../db/folders";
 import { archiveItem, getItemsInFolder } from "../db/items";
 import { subscribeStashSyncStatus, type StashSyncStatus } from "../db/syncClient";
 import { STASH_SYNC_DEV_TOOLS } from "../utils/syncBuildGate";
+import { runUiAction } from "../utils/uiAction";
 import { Colors, Spacing, Typography } from "../theme";
 import { FolderLayout, StashItem } from "../types";
 
@@ -30,6 +32,8 @@ export default function FolderScreen() {
   const [layout, setLayout] = useState<FolderLayout>("grid");
   const [showMap, setShowMap] = useState(false);
   const [refreshing, setRefreshing] = useState(false);
+  const [scrollToTopRequest, setScrollToTopRequest] = useState(0);
+  const showComposeList = COMPOSE_FOLDER_LIST_ENABLED && layout === "list" && !showMap;
   const [addItemMode, setAddItemMode] = useState<AddItemMode | null>(null);
   const [sync, setSync] = useState<StashSyncStatus | null>(null);
 
@@ -61,16 +65,30 @@ export default function FolderScreen() {
       getFolderById(folderId).then((f) => {
         if (f?.layout) setLayout(f.layout);
       });
-      setScrollTopHandler(() => listRef.current?.scrollToOffset({ offset: 0, animated: true }));
-      return () => setScrollTopHandler(null);
-    }, [loadItems, folderId, setScrollTopHandler]),
+    }, [loadItems, folderId]),
   );
 
-  const onRefresh = useCallback(async () => {
+  useFocusEffect(
+    useCallback(() => {
+      setScrollTopHandler(showComposeList
+        ? () => setScrollToTopRequest((request) => request + 1)
+        : () => listRef.current?.scrollToOffset({ offset: 0, animated: true }));
+      return () => setScrollTopHandler(null);
+    }, [setScrollTopHandler, showComposeList]),
+  );
+
+  const onRefresh = useCallback(() => runUiAction(async () => {
     setRefreshing(true);
-    await loadItems();
-    setRefreshing(false);
-  }, [loadItems]);
+    try {
+      await loadItems();
+    } finally {
+      setRefreshing(false);
+    }
+  }), [loadItems]);
+
+  const handleOpenItem = useCallback((id: string) => {
+    router.push({ pathname: "/item/[id]", params: { id } });
+  }, [router]);
 
   const handleLongPress = useCallback(
     (item: StashItem) => {
@@ -151,11 +169,21 @@ export default function FolderScreen() {
     >
       {showMap ? (
         <FolderMap items={items} folderName={folderName} />
+      ) : showComposeList ? (
+        <ComposeFolderList
+          key={folderId}
+          items={items}
+          folderName={folderName ?? "this folder"}
+          onOpenItem={handleOpenItem}
+          onRefresh={onRefresh}
+          refreshing={refreshing}
+          scrollToTopRequest={scrollToTopRequest}
+        />
       ) : (
         <ItemGrid
           ref={listRef}
           items={items}
-          onPress={(item) => router.push({ pathname: "/item/[id]", params: { id: item.id } })}
+          onPress={(item) => handleOpenItem(item.id)}
           onLongPress={(item) => handleLongPress(item)}
           onRefresh={onRefresh}
           refreshing={refreshing}
