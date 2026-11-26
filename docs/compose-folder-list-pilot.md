@@ -13,6 +13,10 @@ pnpm exec expo prebuild --platform android --no-install
 
 Use `arm64-v8a` instead on an ARM64 emulator. The APK is `android/app/build/outputs/apk/debug/app-debug.apk` (`com.zachmanson.stash.debug`). Omit `-PstashComposeFolderList=true` to build the RN baseline. Only the opted-in Android **debug** variant includes the Compose view and this module's Compose runtime dependencies; release uses the disabled module even when the property is passed. The gate is native so it works in a self-contained debug APK with `__DEV__` off and no Metro. No generated Android files need to be tracked.
 
+## Profile on a disposable device
+
+Do not use the ordinary debuggable APK to judge scrolling performance. The optional `-PstashComposePreview=profile` flag builds the same bundled debug variant as a **non-debuggable** `com.zachmanson.stash.composepreview` install with backup disabled. Use it with `-PstashComposeFolderList=true` for Compose or without that property for the React Native control. If seeding with `run-as`, first build and install `-PstashComposePreview=seed` (same isolated ID and signer), seed only synthetic rows, then install the profile APK over it. Never sign into sync in either preview. Use the explicitly selected test serial. For a controlled AOT comparison, run `adb -s <serial> shell cmd package compile -v -m speed -f com.zachmanson.stash.composepreview` after **each** install and check that the reported `actualCompilerFilter` is `speed`, not `verify`. Remove the disposable package after testing. This is not a production Baseline Profile or a release build.
+
 ## Verify and measure
 
 Use only an offline, disposable emulator with a fresh debug app. Do not sign into sync, import personal data, or install either APK onto owner/test devices. Use synthetic text and bundled/local images in an empty List folder and a larger one; keep a Grid control folder. Use the same emulator snapshot and synthetic rows for both APKs.

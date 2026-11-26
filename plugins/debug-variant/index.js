@@ -33,7 +33,7 @@ module.exports = function withDebugVariant(config) {
       const content = `<?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
           xmlns:tools="http://schemas.android.com/tools">
-  <application android:label="Stash (debug)" tools:replace="android:label" />
+  <application android:label="Stash (debug)" android:allowBackup="\${stashDebugAllowBackup}" tools:replace="android:label,android:allowBackup" />
 </manifest>
 `;
       fs.writeFileSync(manifest, content);
@@ -41,16 +41,27 @@ module.exports = function withDebugVariant(config) {
     },
   ]);
 
-  // 2. Add applicationIdSuffix ".debug" to the debug buildType in build.gradle.
+  // 2. Keep the normal debug app separate from a disposable profiling app.
+  // `seed` permits run-as for synthetic fixtures; `profile` enables ART AOT.
   config = withAppBuildGradle(config, (config) => {
     let contents = config.modResults.contents;
-    if (!contents.includes('applicationIdSuffix ".debug"')) {
+    if (!contents.includes('def stashComposePreview =')) {
       const updated = contents.replace(
         /(\s*buildTypes\s*\{\s*debug\s*\{[^}]*?)(\})/,
         (match, head) => {
           // avoid double-application if the block already has it
           if (head.includes("applicationIdSuffix")) return match;
-          return `${head}            applicationIdSuffix ".debug"\n        }`;
+          return `${head}
+            def stashComposePreview = project.findProperty('stashComposePreview')
+            if (stashComposePreview && !(stashComposePreview in ['seed', 'profile'])) {
+                throw new GradleException('stashComposePreview must be seed or profile')
+            }
+            applicationIdSuffix(stashComposePreview ? '.composepreview' : '.debug')
+            manifestPlaceholders['stashDebugAllowBackup'] = stashComposePreview ? 'false' : 'true'
+            if (stashComposePreview == 'profile') {
+                debuggable false
+            }
+        }`;
         },
       );
       if (updated !== contents) {
