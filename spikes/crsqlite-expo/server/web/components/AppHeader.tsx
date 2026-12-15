@@ -12,6 +12,7 @@ export function AppHeader({
   onToggleSidebar,
   onRefresh,
   onNew,
+  onLogout,
 }: {
   sidebarOpen: boolean;
   folderButton: React.Ref<HTMLButtonElement>;
@@ -21,6 +22,7 @@ export function AppHeader({
   onToggleSidebar: () => void;
   onRefresh: () => void;
   onNew: () => void;
+  onLogout: () => void;
 }) {
   return (
     <header className="app-header flex items-center gap-3 px-3 md:px-4">
@@ -52,6 +54,9 @@ export function AppHeader({
             <Icon name="plus" />
           </TooltipIconButton>
         )}
+        <TooltipIconButton aria-label="Log out" disabled={busy} onClick={onLogout}>
+          <Icon name="logout" />
+        </TooltipIconButton>
       </div>
     </header>
   );
