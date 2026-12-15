@@ -99,6 +99,7 @@ test("mobile folder toggle exposes its expanded state and forwards the focus ref
       onToggleSidebar() {},
       onRefresh() {},
       onNew() {},
+      onLogout() {},
     }),
     {
       createNodeMock: (e) =>
@@ -108,8 +109,10 @@ test("mobile folder toggle exposes its expanded state and forwards the focus ref
     },
   );
   assert.equal(ref.current, nativeButton);
-  assert.equal(h.root.findAllByType("button").length, 2);
-  assert.equal(h.root.findAllByType("button").find((b) => b.props["aria-label"] === "Open folders").props["aria-expanded"], true);
+  const buttons = new Map(h.root.findAllByType("button").map((b) => [b.props["aria-label"], b.props]));
+  assert.equal(buttons.get("Open folders")["aria-expanded"], true);
+  assert.equal(buttons.has("New item"), false);
+  assert.equal(buttons.get("Log out").disabled, true);
 });
 
 test("named icons render decorative 18px SVGs that inherit text color", () => {
@@ -119,6 +122,7 @@ test("named icons render decorative 18px SVGs that inherit text color", () => {
     "archive",
     "plus",
     "refresh",
+    "logout",
     "list",
     "grid",
     "back",
