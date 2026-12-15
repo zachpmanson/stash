@@ -517,7 +517,7 @@ export function App() {
             dirty.current = value;
           }}
           onCancel={cancelEditor}
-          onSave={(data, image) => {
+          onSave={(data, image, archiveFallback) => {
             if (editor === "edit" && !Object.keys(data).length) {
               dirty.current = false;
               setEditor(null);
@@ -536,7 +536,9 @@ export function App() {
                   // A blocked/unavailable page must not prevent saving the link.
                   let title = (safeLink(data.content) ?? data.content).slice(0, 500);
                   try {
-                    const result = await request<{ title: string }>("/link-title", "POST", { url: data.content });
+                    const result = await request<{ title: string }>("/link-title", "POST", {
+                      url: data.content, ...(archiveFallback ? { archiveFallback: true } : {}),
+                    });
                     if (typeof result.title === "string" && result.title.trim()) title = result.title.slice(0, 500);
                   } catch (cause) {
                     if (cause instanceof ApiResponseError && cause.status === 400) throw cause;

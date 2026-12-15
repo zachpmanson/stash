@@ -50,6 +50,11 @@ export async function linkEditorChecks({ evaluate, cdp, click, waitFor, json, ba
     assert.ok(await evaluate(`document.querySelector('input[type=url]').labels[0].textContent==='URL (required)' && document.querySelector('.field-error')?.textContent.length>0`), "Base UI Field validation accompanies native invalid URL blocking");
   }
   await input('input[type=url]', 'https://example.com/synthetic-link-title');
+  assert.ok(await evaluate(`(() => {
+    const form=document.querySelector('.reader form'),archive=form.elements.archiveFallback;
+    const help=document.getElementById(archive.getAttribute('aria-describedby')).textContent;
+    return !archive.checked && !new FormData(form).has('archiveFallback') && help.includes('Wayback Machine and archive.is');
+  })()`), 'Archive fallback is unchecked, omitted from FormData and discloses both providers');
   await evaluate(`document.querySelector('.reader form').requestSubmit();document.querySelector('.reader form').requestSubmit()`);
   await waitFor(() => evaluate(`document.querySelector('.reader fieldset')?.disabled`));
   assert.ok(await evaluate(`(()=>{const type=document.querySelector('.type-select'),archive=document.querySelector('.archive-select');type.click();archive.click();return type.disabled && archive.disabled && type.getAttribute('aria-expanded')==='false' && archive.getAttribute('aria-expanded')==='false'})()`), "busy Select buttons cannot open or navigate");
@@ -59,12 +64,14 @@ export async function linkEditorChecks({ evaluate, cdp, click, waitFor, json, ba
   const id = await evaluate(`new URLSearchParams(location.search).get('item')`);
   assert.equal((await json(`/items/${id}`)).title, 'Synthetic & decoded page');
   assert.deepEqual(await evaluate(`window.linkCalls.map(x=>x.url)`), ["/api/link-title", "/api/items"]);
+  assert.deepEqual(await evaluate(`window.linkCalls[0].body`), { url: 'https://example.com/synthetic-link-title' });
   assert.equal(await evaluate(`window.linkCalls[1].body.title`), 'Synthetic & decoded page');
 
   // Existing-link edits keep the optional title and do not re-resolve metadata.
   await click("Edit item");
   await waitFor(() => evaluate(`!!document.querySelector('textarea[name=content]')`));
   assert.equal(await evaluate(`!!document.querySelector('input[name=title]').getBoundingClientRect().height`), true);
+  assert.equal(await evaluate(`!!document.querySelector('input[name=archiveFallback]')`), false);
   await click("Save item");
   await waitFor(() => evaluate(`!document.querySelector('.reader form')`));
   assert.equal(await evaluate(`window.linkCalls.length`), 2);
@@ -73,7 +80,7 @@ export async function linkEditorChecks({ evaluate, cdp, click, waitFor, json, ba
   await mode("url");
   await waitFor(() => evaluate(`!!document.querySelector('input[type=url]')`));
   await input('input[type=url]', 'https://example.com/synthetic-fallback');
-  await evaluate(`window.linkMetadataMode='failure';window.linkSaveFailure=true`);
+  await evaluate(`document.querySelector('input[name=archiveFallback]').labels[0].click();window.linkMetadataMode='failure';window.linkSaveFailure=true`);
   await click("Save item");
   await waitFor(() => evaluate(`document.querySelector('[role=alert]')?.textContent.includes('Synthetic link save failed')`));
   assert.equal(await evaluate(`document.querySelector('input[type=url]').value`), 'https://example.com/synthetic-fallback');
@@ -83,6 +90,12 @@ export async function linkEditorChecks({ evaluate, cdp, click, waitFor, json, ba
   await waitFor(() => evaluate(`document.querySelector('.reader h2')?.textContent==='https://example.com/synthetic-fallback'`));
   const fallbackId = await evaluate(`new URLSearchParams(location.search).get('item')`);
   assert.equal((await json(`/items/${fallbackId}`)).title, 'https://example.com/synthetic-fallback');
+  assert.deepEqual(await evaluate(`window.linkCalls.slice(2).map(({body})=>body)`), [
+    { url: 'https://example.com/synthetic-fallback', archiveFallback: true },
+    { type: 'url', content: 'https://example.com/synthetic-fallback', title: 'https://example.com/synthetic-fallback' },
+    { url: 'https://example.com/synthetic-fallback', archiveFallback: true },
+    { type: 'url', content: 'https://example.com/synthetic-fallback', title: 'https://example.com/synthetic-fallback' },
+  ]);
   const beforeCancel = await evaluate(`window.linkCalls.length`);
   await click("New item");
   await mode("url");

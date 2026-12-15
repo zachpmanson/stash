@@ -179,9 +179,10 @@ export function installApi(
     let payload: unknown;
     try { payload = await c.req.json(); }
     catch { throw new ApiError(400, "Invalid JSON"); }
-    const data = body(payload, ["url"]);
+    const data = body(payload, ["url", "archiveFallback"]);
+    if ("archiveFallback" in data && typeof data.archiveFallback !== "boolean") fail();
     const value = url(data.url);
-    return c.json({ title: await linkTitle(value) }, 201);
+    return c.json({ title: await linkTitle(value, data.archiveFallback === true) }, 201);
   });
   function route(
     method: "get" | "post" | "patch" | "put",
