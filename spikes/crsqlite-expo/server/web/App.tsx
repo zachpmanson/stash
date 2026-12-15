@@ -30,7 +30,7 @@ export {
   safeLink,
 } from "./items.js";
 
-export function App() {
+export function App({ onLogout }: { onLogout: () => void }) {
   const { route, setRoute, writeRoute } = useWebRoute();
   const { folderId, archived, selected, offset } = route;
   const [folders, setFolders] = useState<Folder[]>([]);
@@ -400,6 +400,11 @@ export function App() {
         onToggleSidebar={() => setSidebarOpen(!sidebarOpen)}
         onRefresh={() => void refresh()}
         onNew={startNew}
+        onLogout={() => {
+          if (busy || mutationInFlight.current || !discard()) return;
+          dirty.current = false;
+          onLogout();
+        }}
       />
       <div className="feedback px-4" role="status" aria-live="polite">
         {(busy || loading) && <Spinner />}

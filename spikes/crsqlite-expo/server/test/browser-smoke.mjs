@@ -1090,6 +1090,18 @@ try {
   console.log(
     "PASS cross-site browser WebSocket rejected; no private synthetic frames disclosed",
   );
+
+  // The cross-site challenge above may itself evict Basic credentials. Log in
+  // afresh and prove the clean URL works before testing the toolbar button.
+  await cdp('Page.navigate', { url: `http://review:${password}@127.0.0.1:${proxyPort}/` }, sessionId);
+  await waitFor(() => evaluate(`location.port==='${proxyPort}' && document.readyState==='complete'`));
+  await cdp('Page.navigate', { url: `http://127.0.0.1:${proxyPort}/` }, sessionId);
+  await waitFor(() => evaluate(`!new URL(location.href).username && !!document.querySelector('.item-card')`));
+  await click('Log out');
+  await waitFor(() => evaluate(`document.querySelector('[role=status]')?.textContent === 'Logged out of Stash.'`));
+  assert.ok(await evaluate(`!document.querySelector('.shell') && document.querySelector('a')?.textContent==='Log in'`));
+  assert.equal((await evaluate(wsExpr)).opened, false, 'logged-out browser must not authenticate a new same-origin connection');
+  console.log('PASS logout removes Stash and evicts the cached Caddy login');
 } finally {
   for (const fn of cleanup.reverse()) await fn();
 }
