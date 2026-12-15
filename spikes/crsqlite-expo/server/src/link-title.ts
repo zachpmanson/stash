@@ -1,13 +1,17 @@
 import { Resolver } from "node:dns/promises";
 import { isIP } from "node:net";
-import { request as httpRequest } from "node:http";
+import { request as httpRequest, type IncomingHttpHeaders } from "node:http";
 import { request as httpsRequest } from "node:https";
 import ipaddr from "ipaddr.js";
 import { SAXParser } from "parse5-sax-parser";
 
 type Address = { address: string; family: 4 | 6 };
 const MAX_BYTES = 256 * 1024;
+const MAX_HEADER_BYTES = 16 * 1024;
 const DEADLINE_MS = 5000;
+const WAYBACK_DEADLINE_MS = 10000;
+const WAYBACK_HOST = "web.archive.org";
+const ARCHIVE_IS_HOST = "archive.is";
 
 export function publicAddress(value: string): boolean {
   if (!ipaddr.isValid(value) || value.includes("%")) return false;
@@ -92,7 +96,10 @@ export function htmlTitle(html: string): string | null {
     else if (!rawText && /[^\t\n\f\r ]/.test(text)) stop(); // Non-space head text starts the body.
   });
   parser.end(html.slice(0, 32 * 1024));
-  return clean(meta["og:title"]) ?? clean(meta["twitter:title"]) ?? clean(title);
+  const documentTitle = clean(title);
+  // Preferred metadata must not hide a challenge page's real head title.
+  if (documentTitle && isChallengeTitle(documentTitle)) return null;
+  return clean(meta["og:title"]) ?? clean(meta["twitter:title"]) ?? documentTitle;
 }
 
 type Dependencies = {
@@ -102,21 +109,115 @@ type Dependencies = {
   maxBytes?: number;
 };
 
-/** Four bounded, credential-free public-page requests; never acquires a DB handle. */
+type Replay = {
+  lookup: URL;
+  timeoutMs: number;
+  // Return the represented URL, null for an opaque capture ID, or undefined
+  // for a route that isn't an existing snapshot.
+  capture: (url: URL) => string | null | undefined;
+};
+
+function isArchiveHost(url: URL): boolean {
+  const host = url.hostname.replace(/\.$/, "");
+  return host === WAYBACK_HOST || host === ARCHIVE_IS_HOST;
+}
+
+function existingReplays(original: URL): Replay[] {
+  const wayback = `https://${WAYBACK_HOST}`;
+  const archiveIs = `https://${ARCHIVE_IS_HOST}`;
+  const at = (url: URL, origin: string) => url.origin === origin && !/[?#]/.test(url.href);
+  return [
+    {
+      // Earliest capture, identity replay (no toolbar or HTML rewriting).
+      lookup: new URL(`${wayback}/web/0id_/${original.href}`),
+      timeoutMs: WAYBACK_DEADLINE_MS,
+      capture: url => at(url, wayback) ? /^\/web\/\d{14}id_\/(.+)$/.exec(url.pathname)?.[1] : undefined,
+    },
+    {
+      lookup: new URL(`${archiveIs}/newest/${original.href}`),
+      timeoutMs: DEADLINE_MS,
+      capture: url => {
+        if (!at(url, archiveIs)) return undefined;
+        if (/^\/[a-z\d]{5}$/i.test(url.pathname)) return null;
+        return /^\/(?:\d{14}|\d{4}\.\d{2}\.\d{2}-\d{6})\/(.+)$/.exec(url.pathname)?.[1];
+      },
+    },
+  ];
+}
+
+function isSnapshot(headers: IncomingHttpHeaders, captured: string | null | undefined, original: URL): boolean {
+  if (captured === undefined || (captured !== null && captured !== original.href)) return false;
+  const date = headers["memento-datetime"];
+  if (typeof date !== "string" || !Number.isFinite(Date.parse(date))) return false;
+  // Memento's original relation binds opaque snapshot IDs to this exact URL.
+  // A contradictory original relation also invalidates a dated replay path.
+  return validOriginalRelations(headers.link ?? "", original.href, captured === null);
+}
+
+function validOriginalRelations(link: string | string[], original: string, requireBinding: boolean): boolean {
+  if (typeof link !== "string" || link.length > MAX_HEADER_BYTES) return false;
+  // Walk each link and its parameters in order: commas and semicolons inside
+  // targets or quoted values aren't separators. Skip empty list members, not
+  // malformed entries.
+  const entry = /<([^<>\s]*)>[ \t]*/y;
+  const param = /;[ \t]*([!#$%&'*+.^_`|~\w-]+)[ \t]*(?:=[ \t]*(?:"((?:[^"\\]|\\.)*)"|([!#$%&'*+.^_`|~\w-]+)))?[ \t]*/y;
+  let cursor = 0;
+  let bound = false;
+  while (cursor < link.length) {
+    while (link[cursor] === "," || link[cursor] === " " || link[cursor] === "\t") cursor++;
+    if (cursor === link.length) break;
+    entry.lastIndex = cursor;
+    const value = entry.exec(link);
+    if (!value) return false;
+    cursor = entry.lastIndex;
+    let relations: string | undefined;
+    let hasAnchor = false;
+    while (link[cursor] === ";") {
+      param.lastIndex = cursor;
+      const field = param.exec(link);
+      if (!field) return false;
+      cursor = param.lastIndex;
+      const name = field[1].toLowerCase();
+      if (name === "anchor") hasAnchor = true;
+      if (name !== "rel") continue;
+      if (relations !== undefined) return false;
+      relations = field[2]?.replace(/\\(.)/g, "$1") ?? field[3];
+      if (!relations) return false;
+    }
+    if (relations?.toLowerCase().split(/[ \t]+/).includes("original")) {
+      // An explicit anchor can change which resource this relation describes.
+      if (hasAnchor || value[1] !== original) return false;
+      bound = true;
+    }
+    if (cursor < link.length && link[cursor] !== ",") return false;
+  }
+  return bound || !requireBinding;
+}
+
+function isChallengeHeader(value: string | string[] | undefined): boolean {
+  return typeof value === "string" && /(?:^|,)\s*challenge\s*(?:,|$)/i.test(value);
+}
+
+function isChallengeTitle(title: string): boolean {
+  return /^(?:just a moment|attention required|access denied|request blocked|verify (?:that )?you are human|please enable javascript|checking your browser|captcha challenge|robot or human)(?: *[.!?:…]+)?(?: *[|–—-] *cloudflare)?$/i.test(title);
+}
+
+function isArchiveInterstitial(title: string): boolean {
+  return /^(?:(?:the )?wayback machine|internet archive|archive\.(?:is|today|ph))(?:\s*[.:|–-]|$)/i.test(title);
+}
+
+/** Four concurrent lookups, each with one bounded fetch chain per enabled source. */
 export function createLinkTitleResolver(deps: Dependencies = {}) {
   let active = 0;
-  return async (value: string): Promise<string> => {
-    const fallback = value.slice(0, 500);
-    if (active >= 4) return fallback;
-    active++;
+  async function lookup(start: URL, original: URL, onPublic?: () => void, replay?: Replay): Promise<string | null> {
     const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), deps.timeoutMs ?? DEADLINE_MS);
+    const timer = setTimeout(() => controller.abort(), deps.timeoutMs ?? replay?.timeoutMs ?? DEADLINE_MS);
     // The race also bounds an injected/unresponsive DNS implementation; production
     // DNS is cancelled on abort, and Node destroys an in-flight HTTP request.
     const aborted = new Promise<never>((_, reject) => controller.signal.addEventListener("abort", () => reject(new Error("Title lookup timed out")), { once: true }));
     try {
       return await Promise.race([(async () => {
-        let url = target(value);
+        let url = target(start.href);
         for (let redirects = 0; redirects <= 3; redirects++) {
           controller.signal.throwIfAborted();
           const host = url.hostname.replace(/^\[|\]$/g, "");
@@ -124,6 +225,7 @@ export function createLinkTitleResolver(deps: Dependencies = {}) {
           const addresses: Address[] = family ? [{ address: host, family: family as 4 | 6 }] : await (deps.resolve ?? resolvePublic)(host, controller.signal);
           controller.signal.throwIfAborted();
           if (!addresses.length || addresses.some(a => !publicAddress(a.address) || isIP(a.address) !== a.family)) throw new Error("Non-public DNS answer");
+          if (redirects === 0) onPublic?.();
           const pinned = addresses[0];
           const result = await new Promise<{ redirect?: string; html?: string }>((resolve, reject) => {
             const request = deps.request ?? (url.protocol === "https:" ? httpsRequest : httpRequest);
@@ -136,7 +238,7 @@ export function createLinkTitleResolver(deps: Dependencies = {}) {
                 else callback(null, pinned.address, pinned.family);
               },
               headers: { "User-Agent": "Stash/1.0 (link title)", Accept: "text/html", "Accept-Encoding": "identity" },
-              maxHeaderSize: 16384,
+              maxHeaderSize: MAX_HEADER_BYTES,
             }, res => {
               const stop = () => { res.destroy(); req.destroy(); };
               res.on("error", reject);
@@ -144,11 +246,14 @@ export function createLinkTitleResolver(deps: Dependencies = {}) {
                 resolve({ redirect: res.headers.location }); stop(); return;
               }
               if (res.statusCode !== 200 || !/^text\/html(?:\s*;|$)/i.test(res.headers["content-type"] ?? "") ||
-                  (res.headers["content-encoding"] && res.headers["content-encoding"] !== "identity")) {
+                  (res.headers["content-encoding"] && res.headers["content-encoding"] !== "identity") ||
+                  isChallengeHeader(res.headers["cf-mitigated"]) ||
+                  (replay && (isChallengeHeader(res.headers["x-archive-orig-cf-mitigated"]) ||
+                    !isSnapshot(res.headers, replay.capture(url), original)))) {
                 reject(new Error("Unsupported page")); stop(); return;
               }
               const chunks: Buffer[] = [];
-              const limit = deps.maxBytes ?? MAX_BYTES;
+              const limit = deps.maxBytes ?? (replay ? 32 * 1024 : MAX_BYTES);
               let bytes = 0;
               let finished = false;
               const finish = () => {
@@ -174,16 +279,52 @@ export function createLinkTitleResolver(deps: Dependencies = {}) {
             req.on("error", reject);
             req.end();
           });
-          if (result.redirect) { url = target(new URL(result.redirect, url).href); continue; }
-          return htmlTitle(result.html ?? "") ?? fallback;
+          if (result.redirect) {
+            const next = new URL(result.redirect, url);
+            if (replay) {
+              const captured = replay.capture(next);
+              if (captured === undefined || (captured !== null && captured !== original.href)) return null;
+            } else if (isArchiveHost(next) && !isArchiveHost(original)) {
+              // Only the opt-in fallback may share a non-archive URL with a provider.
+              return null;
+            }
+            url = target(next.href);
+            continue;
+          }
+          const title = htmlTitle(result.html ?? "");
+          return title && !isChallengeTitle(title) && (!replay || !isArchiveInterstitial(title)) ? title : null;
         }
-        return fallback;
+        return null;
       })(), aborted]);
     } catch {
-      return fallback;
+      return null;
     } finally {
       controller.abort();
       clearTimeout(timer);
+    }
+  }
+
+  return async (value: string, archiveFallback = false): Promise<string> => {
+    const fallback = value.slice(0, 500);
+    if (active >= 4) return fallback;
+    active++;
+    try {
+      const original = target(value);
+      let isPublic = false;
+      const direct = await lookup(original, original, () => { isPublic = true; });
+      if (direct) return direct;
+      // target() removed the fragment. Skip *all* queries, even an empty `?`,
+      // rather than disclosing secrets or looking up a different URL.
+      if (archiveFallback && isPublic && !original.href.includes("?")) {
+        for (const replay of existingReplays(original)) {
+          const title = await lookup(replay.lookup, original, undefined, replay);
+          if (title) return title;
+        }
+      }
+      return fallback;
+    } catch {
+      return fallback;
+    } finally {
       active--;
     }
   };

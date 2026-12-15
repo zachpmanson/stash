@@ -51,6 +51,7 @@ test("new link has a required URL field, hides/disables title, preserves content
   const h = await fixture(t);
   assert.equal(h.editor().findByProps({ name: "title" }).parent.props.hidden, false);
   assert.equal(h.editor().findByType("textarea").props.maxLength, 48000);
+  assert.equal(h.editor().findAllByProps({ name: "archiveFallback" }).length, 0);
   await flush(() => h.editor().findByType("textarea").props.onChange({ target: { value: "https://example.com/draft" } }));
   await h.setType("url");
   const input = h.editor().findByProps({ name: "content" });
@@ -81,6 +82,7 @@ test("editing an existing link retains editable title and dirty-only content/tit
   const h = await fixture(t, false, sample);
   assert.equal(h.editor().findAllByType(Select.Root).length, 0);
   assert.equal(h.editor().findByProps({ name: "title" }).parent.props.hidden, false);
+  assert.equal(h.editor().findAllByProps({ name: "archiveFallback" }).length, 0);
   await h.submit({ title: sample.title, content: sample.content });
   await h.submit({ title: "Edited title", content: sample.content });
   assert.deepEqual(h.state.saved, [{}, { title: "Edited title" }]);
@@ -98,6 +100,24 @@ for (const failMetadata of [false, true]) test(`App saves fetched title or URL f
   assert.deepEqual(JSON.parse(writes[1].body), { type: "url", content: "https://example.com/article", title: failMetadata ? "https://example.com/article" : h.state.title });
   assert.equal(h.renderer.root.findAllByType(ItemEditor).length, 0);
   assert.equal(h.renderer.root.findByType(ItemReader).props.item.title, failMetadata ? "https://example.com/article" : h.state.title);
+});
+
+test("new link has an unchecked, disclosed archive opt-in and sends it only to metadata on Save", async t => {
+  const h = await fixture(t, true);
+  await h.setType("url");
+  const checkbox = h.editor().findByProps({ name: "archiveFallback" });
+  assert.equal(checkbox.props.type, "checkbox");
+  assert.ok(!checkbox.props.defaultChecked && !checkbox.props.checked);
+  assert.match(checkbox.parent.children.filter(c => typeof c === "string").join(""), /existing archived copies/);
+  assert.match(h.editor().findByProps({ id: checkbox.props["aria-describedby"] }).props.children, /share this URL with the Wayback Machine and archive\.is/);
+  assert.equal(h.state.calls.filter(c => c.method === "POST").length, 0);
+  const url = "https://example.com/article";
+  await h.submit({ type: "url", content: url, archiveFallback: "on" });
+  const writes = h.state.calls.filter(c => c.method === "POST");
+  assert.deepEqual(writes.map(c => [c.url, JSON.parse(c.body)]), [
+    ["/api/link-title", { url, archiveFallback: true }],
+    ["/api/items", { type: "url", content: url, title: h.state.title }],
+  ]);
 });
 
 test("metadata waits within App mutation lock, ignores duplicate submits/cancel, and save error retains draft for retry", async t => {

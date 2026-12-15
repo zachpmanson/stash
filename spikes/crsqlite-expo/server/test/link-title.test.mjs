@@ -25,6 +25,7 @@ function fixture(pages, options = {}) {
       res.headers = { "content-type": "text/html; charset=utf-8", ...page.headers };
       const abort = () => { res.destroy(); req.emit("error", new Error("aborted")); };
       opts.signal.addEventListener("abort", abort, { once: true });
+      if (page.stallHeaders) return;
       callback(res);
       if (!page.stall && !res.destroyed) {
         for (const chunk of page.chunks ?? [page.html ?? "<title>Page title</title>"]) res.write(Buffer.from(chunk));
@@ -257,17 +258,221 @@ test("one deadline covers DNS, headers and a stalled body; at most four requests
   assert.equal(stall.calls.length, 4);
 });
 
-test("authenticated metadata route never acquires SQLite, forwards only the URL and performs no mutation", async () => {
+const article = "https://example.com/story";
+const wayback = `https://web.archive.org/web/0id_/${article}`;
+const waybackReplay = `https://web.archive.org/web/20221025190914id_/${article}`;
+const archiveIs = `https://archive.is/newest/${article}`;
+const archiveShort = "https://archive.is/Ab12C";
+const archiveDated = `https://archive.is/20221025190914/${article}`;
+const denied = { status: 403 };
+const redirect = location => ({ status: 302, headers: { location } });
+const snapshot = (title, original = article) => ({
+  html: `<title>${title}</title>`,
+  headers: { "memento-datetime": "Tue, 25 Oct 2022 19:09:14 GMT", link: `<${original}>; rel="original"` },
+});
+const urls = h => h.calls.map(c => c.url);
+
+test("archives are opt-in and never queried if the original supplies a title", async () => {
+  for (const option of [undefined, false]) {
+    const off = fixture([denied, redirect(waybackReplay), snapshot("Do not share")]);
+    assert.equal(await off.resolve(article, option), article);
+    assert.deepEqual(urls(off), [article]);
+  }
+  for (const title of ["Internet Archive", "Access Denied: A History of Censorship"]) {
+    const direct = fixture([{ html: `<title>${title}</title>` }]);
+    assert.equal(await direct.resolve(article, true), title);
+    assert.deepEqual(urls(direct), [article]);
+  }
+});
+
+test("live HTTP 200 challenges use the URL or, when opted in, the verified replay title", async () => {
+  for (const page of [
+    { headers: { "cf-mitigated": "Challenge" } },
+    { html: "<title>Just a moment…</title>" },
+    { html: '<meta property=og:title content="Generic site"><title> Just a moment&hellip; </title>' },
+    { html: "<title>Attention Required! | Cloudflare</title>" },
+  ]) {
+    const off = fixture([page]);
+    assert.equal(await off.resolve(article), article);
+    assert.deepEqual(urls(off), [article]);
+    const on = fixture([page, redirect(waybackReplay), snapshot("Archived story")]);
+    assert.equal(await on.resolve(article, true), "Archived story");
+    assert.deepEqual(urls(on), [article, wayback, waybackReplay]);
+  }
+});
+
+test("live redirects cannot share with the configured providers; opt-in uses the original URL through fallback", async () => {
+  for (const location of ["https://web.archive.org/save/private?secret=redirect", "//ARCHIVE.IS./Ab12C?secret=redirect"]) {
+    const hosts = [];
+    const off = fixture([redirect("https://other.example/moved"), redirect(location), {}], {
+      resolve: async host => { hosts.push(host); return publicDNS(); },
+    });
+    assert.equal(await off.resolve(article), article);
+    assert.deepEqual(urls(off), [article, "https://other.example/moved"]);
+    assert.deepEqual(hosts, ["example.com", "other.example"]);
+    const on = fixture([redirect(location), redirect(waybackReplay), snapshot("Archived story")]);
+    assert.equal(await on.resolve(article, true), "Archived story");
+    assert.deepEqual(urls(on), [article, wayback, waybackReplay]);
+  }
+  const queried = article + "?secret=original";
+  const skip = fixture([redirect(archiveShort + "?secret=redirect"), {}]);
+  assert.equal(await skip.resolve(queried, true), queried);
+  assert.deepEqual(urls(skip), [queried]);
+});
+
+test("explicitly pasted archive URLs are still eligible for direct title lookup", async () => {
+  for (const url of [waybackReplay, archiveShort + "?explicit=1"]) {
+    const h = fixture([{ html: "<title>Archived page</title>" }]);
+    assert.equal(await h.resolve(url), "Archived page");
+    assert.deepEqual(urls(h), [url]);
+  }
+});
+
+test("Wayback then archive.is prefer matching existing captures and never forward the fragment or redirect destination", async () => {
+  const originalRedirect = "https://other.example/signed?secret=origin-only";
+  const viaWayback = fixture([redirect(originalRedirect), denied, redirect(waybackReplay), snapshot("Wayback &amp; title")]);
+  assert.equal(await viaWayback.resolve(`${article}#private-note`, true), "Wayback & title");
+  assert.deepEqual(urls(viaWayback), [article, originalRedirect, wayback, waybackReplay]);
+  for (const archiveReplay of [archiveShort, archiveDated, `https://archive.is/2022.10.25-190914/${article}`]) {
+    const viaArchiveIs = fixture([{ html: "<body>No title</body>" }, { status: 404 }, redirect(archiveReplay), snapshot("archive.is title")]);
+    assert.equal(await viaArchiveIs.resolve(article, true), "archive.is title");
+    assert.deepEqual(urls(viaArchiveIs), [article, wayback, archiveIs, archiveReplay]);
+    assert.ok(viaArchiveIs.calls.every(({ opts }) => opts.method === "GET" && opts.agent === false && !opts.headers.Cookie && !opts.headers.Referer));
+  }
+});
+
+test("archive sharing skips query URLs, unsupported URLs and non-public original DNS", async () => {
+  for (const suffix of ["?password=private", "?", "?password=private#fragment"]) {
+    const h = fixture([denied]);
+    assert.equal(await h.resolve(article + suffix, true), article + suffix);
+    assert.deepEqual(urls(h), [(article + suffix).split("#")[0]]);
+  }
+  for (const value of ["http://localhost/story", "http://127.0.0.1/story", "https://user:pass@example.com/story", "https://example.com:444/story", "file:///story"]) {
+    const h = fixture([denied]);
+    assert.equal(await h.resolve(value, true), value);
+    assert.equal(h.calls.length, 0);
+  }
+  const hosts = [];
+  const mixed = fixture([denied], { resolve: async host => {
+    hosts.push(host);
+    return [...await publicDNS(), { address: "10.0.0.1", family: 4 }];
+  } });
+  assert.equal(await mixed.resolve(article, true), article);
+  assert.deepEqual(hosts, ["example.com"]);
+  assert.equal(mixed.calls.length, 0);
+});
+
+test("archives cannot follow redirects to unrelated, nonpublic, non-replay, credentialed or query targets", async () => {
+  for (const location of ["https://attacker.example/", "http://127.0.0.1/", waybackReplay.replace("example.com", "other.example"),
+    waybackReplay.replace("https://web", "https://x:y@web"), waybackReplay + "?secret=untrusted", "https://web.archive.org/save/" + article,
+    waybackReplay.replace("id_/", "/")]) {
+    const h = fixture([denied, redirect(location), denied]);
+    assert.equal(await h.resolve(article, true), article);
+    assert.deepEqual(urls(h), [article, wayback, archiveIs]);
+  }
+  for (const location of ["https://archive.ph/Ab12C", "/submit/", "/newest/https://other.example/", archiveDated.replace("example.com", "other.example"), archiveShort + "?secret=untrusted"]) {
+    const h = fixture([denied, denied, redirect(location)]);
+    assert.equal(await h.resolve(article, true), article);
+    assert.deepEqual(urls(h), [article, wayback, archiveIs]);
+  }
+});
+
+test("only verified snapshot titles count, not archive lookup wrappers, unbound IDs or interstitials", async () => {
+  const challenged = snapshot("Challenge header on a plausible title");
+  for (const page of [snapshot("Wrong original", "https://other.example/"), { html: "<title>Archive.is search</title>" },
+    { ...snapshot("Blocked snapshot"), status: 403 }, snapshot("Just a moment…"), snapshot("Wayback Machine"),
+    { ...challenged, headers: { ...challenged.headers, "x-archive-orig-cf-mitigated": "challenge" } },
+    { html: "<title>Unbound capture</title>", headers: { "memento-datetime": snapshot("x").headers["memento-datetime"] } }]) {
+    const h = fixture([denied, snapshot("Wayback search wrapper"), redirect(archiveShort), page]);
+    assert.equal(await h.resolve(article, true), article);
+    assert.deepEqual(urls(h), [article, wayback, archiveIs, archiveShort]);
+  }
+  const wrapper = fixture([denied, redirect(waybackReplay), { html: "<title>Archive toolbar</title>" }, snapshot("archive.is index")]);
+  assert.equal(await wrapper.resolve(article, true), article);
+  assert.deepEqual(urls(wrapper), [article, wayback, waybackReplay, archiveIs]);
+});
+
+test("Memento original relations bind the exact URL across Link parameters and relation lists", async () => {
+  const wrong = "https://other.example/a,b";
+  const bound = snapshot("Bound title");
+  const page = link => ({ ...bound, headers: { ...bound.headers, link } });
+  for (const link of [
+    `<${article}>; rel=original`,
+    `<${article}>; type="text/html"; rel=original; foo=bar`,
+    `<${wrong}>; rel=alternate; title="Not an original, with a ; semicolon and a \\"quote\\"", <${article}>; rel="alternate Original"; type="text/html"`,
+    `<${article}>; rel="original", <${article}>; title="Same URL"; rel=original`,
+    `, \t<${wrong}>; rel=alternate, , <${article}>; rel=original,\t, `,
+  ]) {
+    const h = fixture([denied, denied, redirect(archiveShort), page(link)]);
+    assert.equal(await h.resolve(article, true), "Bound title", link);
+    assert.deepEqual(urls(h), [article, wayback, archiveIs, archiveShort]);
+  }
+  for (const link of [`<${wrong}>; title=original; rel="alternate x-original"`, ", \t, "]) {
+    const unbound = fixture([denied, denied, redirect(archiveShort), page(link)]);
+    assert.equal(await unbound.resolve(article, true), article);
+    const dated = fixture([denied, redirect(waybackReplay), page(link)]);
+    assert.equal(await dated.resolve(article, true), "Bound title");
+  }
+  for (const link of [
+    `<${wrong}>; type="text/html"; rel=original`,
+    `<${wrong}>; type="text/html"; rel="alternate original", <${article}>; rel="original"`,
+    `, <${article}>; rel="original", , <${wrong}>; title="Wrong"; rel=original, `,
+    `<${article}>; rel="original" <${article}>; rel="original"`,
+    `<${article}>; rel="original"; rel=alternate`,
+    `<${article}>; rel="original"; anchor="${wrong}"`,
+    `<${article}>; rel="original"; title="unterminated`,
+    `<${article}>; rel="original"; title="${"x".repeat(16384)}"`,
+  ]) {
+    const h = fixture([denied, redirect(waybackReplay), page(link), redirect(archiveShort), page(link)]);
+    assert.equal(await h.resolve(article, true), article, link.slice(0, 120));
+    assert.deepEqual(urls(h), [article, wayback, waybackReplay, archiveIs, archiveShort]);
+  }
+});
+
+test("archive connections are pinned and revalidated, with bounded redirects and snapshot bytes", async () => {
+  const hosts = [];
+  const h = fixture([denied, redirect(waybackReplay), redirect(archiveShort), snapshot("Archived story")], { resolve: async host => {
+    hosts.push(host);
+    return hosts.length === 3 ? [{ address: "127.0.0.1", family: 4 }] : publicDNS();
+  } });
+  assert.equal(await h.resolve(article, true), "Archived story");
+  assert.deepEqual(hosts, ["example.com", "web.archive.org", "web.archive.org", "archive.is", "archive.is"]);
+  assert.deepEqual(urls(h), [article, wayback, archiveIs, archiveShort]);
+  h.calls[3].opts.lookup("archive.is", {}, (error, address) => { assert.equal(error, null); assert.equal(address, "93.184.215.14"); });
+  const loop = fixture([denied, ...Array.from({ length: 4 }, () => redirect(waybackReplay)), denied]);
+  assert.equal(await loop.resolve(article, true), article);
+  assert.deepEqual(urls(loop), [article, wayback, waybackReplay, waybackReplay, waybackReplay, archiveIs]);
+  const large = fixture([denied, redirect(waybackReplay), { ...snapshot("Early"), chunks: ["<title>Early</title>", " ".repeat(32768), "<meta property=og:title content=Late>"] }]);
+  assert.equal(await large.resolve(article, true), "Early");
+  assert.ok(large.calls[2].req.destroyed);
+});
+
+test("per-source deadlines recover from stalls without releasing the lookup concurrency slot early", async () => {
+  const timeout = fixture([{ stall: true }, redirect(waybackReplay), { ...snapshot("Stalled capture"), stall: true }, redirect(archiveShort), snapshot("Next source")], { timeoutMs: 30 });
+  assert.equal(await timeout.resolve(article, true), "Next source");
+  assert.deepEqual(urls(timeout), [article, wayback, waybackReplay, archiveIs, archiveShort]);
+  const saturated = fixture([...Array(4).fill(denied), ...Array(4).fill({ stallHeaders: true }), ...Array(4).fill(denied)], { timeoutMs: 65 });
+  const running = Array.from({ length: 4 }, () => saturated.resolve(article, true));
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(saturated.calls.length, 8);
+  assert.equal(await saturated.resolve("https://example.com/fifth", true), "https://example.com/fifth");
+  assert.deepEqual(await Promise.all(running), Array(4).fill(article));
+  assert.deepEqual(urls(saturated), [...Array(4).fill(article), ...Array(4).fill(wayback), ...Array(4).fill(archiveIs)]);
+});
+
+test("authenticated metadata route never acquires SQLite, forwards only URL and opt-in, and performs no mutation", async () => {
   const app = new Hono();
-  let resolved;
-  installApi(app, { use() { throw Error("Metadata must not acquire DB"); } }, "owner", () => { throw Error("No notification"); }, null, async url => { resolved = url; return "Fixture page"; });
-  const res = await app.request("http://localhost/api/link-title", {
-    method: "POST", headers: { "X-Auth-User": "owner", "X-Stash-Request": "1", "Content-Type": "application/json", Authorization: "Basic private" },
-    body: JSON.stringify({ url: "https://example.com" }),
-  });
-  assert.equal(res.status, 201);
-  assert.deepEqual(await res.json(), { title: "Fixture page" });
-  assert.equal(resolved, "https://example.com/");
+  const resolved = [];
+  installApi(app, { use() { throw Error("Metadata must not acquire DB"); } }, "owner", () => { throw Error("No notification"); }, null, async (...args) => { resolved.push(args); return "Fixture page"; });
+  for (const fields of [{}, { archiveFallback: false }, { archiveFallback: true }]) {
+    const res = await app.request("http://localhost/api/link-title", {
+      method: "POST", headers: { "X-Auth-User": "owner", "X-Stash-Request": "1", "Content-Type": "application/json", Authorization: "Basic private" },
+      body: JSON.stringify({ url: "https://example.com", ...fields }),
+    });
+    assert.equal(res.status, 201);
+    assert.deepEqual(await res.json(), { title: "Fixture page" });
+  }
+  assert.deepEqual(resolved, [["https://example.com/", false], ["https://example.com/", false], ["https://example.com/", true]]);
 });
 
 test("real metadata route inherits auth, CSRF, body limits and validation; private URL lookup is read-only fallback", async t => {
@@ -276,10 +481,11 @@ test("real metadata route inherits auth, CSRF, body limits and validation; priva
   assert.equal((await fetch(h.base + "/api/link-title", { method: "POST" })).status, 401);
   for (const headers of [{ "X-Stash-Request": "" }, { Origin: "https://attacker.example" }, { "Sec-Fetch-Site": "cross-site" }])
     assert.equal((await h.api("/link-title", "POST", { url: "https://example.com/" }, headers)).status, 403);
-  for (const data of [{}, { url: "file:///etc/passwd" }, { url: "https://u:p@example.com" }, { url: "https://example.com", auth: "bad" }])
+  for (const data of [{}, { url: "file:///etc/passwd" }, { url: "https://u:p@example.com" }, { url: "https://example.com", auth: "bad" },
+    ...["true", null, 1, {}].map(archiveFallback => ({ url: "https://example.com", archiveFallback }))])
     assert.equal((await h.api("/link-title", "POST", data)).status, 400);
   assert.equal((await h.api("/link-title", "POST", { url: "a".repeat(70000) })).status, 413);
-  assert.deepEqual(await h.json("/link-title", "POST", { url: "http://127.0.0.1/" }), { title: "http://127.0.0.1/" });
+  assert.deepEqual(await h.json("/link-title", "POST", { url: "http://127.0.0.1/", archiveFallback: true }), { title: "http://127.0.0.1/" });
   const after = await (await fetch(h.base + "/healthz")).json();
   assert.deepEqual(after, before);
 });

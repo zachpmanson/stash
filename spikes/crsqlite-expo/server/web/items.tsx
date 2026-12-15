@@ -137,13 +137,14 @@ export function ItemEditor({
 }: {
   item: Item | null;
   busy: boolean;
-  onSave: (data: Record<string, string>, image?: ImageUpload) => void;
+  onSave: (data: Record<string, string>, image?: ImageUpload, archiveFallback?: boolean) => void;
   onCancel: () => void;
   onDirty?: (dirty: boolean) => void;
 }) {
   const contentHelpId = useId();
   const contentId = useId();
   const fileId = useId();
+  const archiveHelpId = useId();
   const [newType, setNewType] = useState("text");
   const isLink = (item?.type ?? newType) === "url";
   const newLink = !item && isLink;
@@ -194,7 +195,9 @@ export function ItemEditor({
             if (changes[key] === initial[key]) delete changes[key];
           }
         if (newLink) delete changes.title;
-        onSave(changes);
+        const archiveFallback = newLink && changes.archiveFallback === "on";
+        delete changes.archiveFallback;
+        onSave(changes, undefined, archiveFallback);
       }}
     >
       <h2>{item ? "Edit item" : "New item"}</h2>
@@ -266,6 +269,13 @@ export function ItemEditor({
         </Field.Description>
         {newLink && <><Field.Error className="field-error" match="valueMissing">Enter a URL.</Field.Error><Field.Error className="field-error" match="typeMismatch">Enter a full URL.</Field.Error></>}
         </Field.Root>}
+        {newLink && <>
+          <label className="check">
+            <input type="checkbox" name="archiveFallback" aria-describedby={archiveHelpId} />
+            Try existing archived copies for the title
+          </label>
+          <p id={archiveHelpId} className="field-help">If the original title lookup fails, Stash may share this URL with the Wayback Machine and archive.is. URLs with queries are skipped; fragments are not shared.</p>
+        </>}
         <div className="actions">
           <Button type="submit" className="primary">
             {busy ? "Saving…" : "Save item"}
