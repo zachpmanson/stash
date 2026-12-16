@@ -1,4 +1,5 @@
 import React, { useEffect, useState } from "react";
+import { flushSync } from "react-dom";
 import { createRoot } from "react-dom/client";
 import { Tooltip } from "@base-ui/react/tooltip";
 import { App } from "./App.js";
@@ -11,7 +12,8 @@ function Session() {
 
   useEffect(() => {
     const changed = (event: StorageEvent) => {
-      if (event.key === logoutKey) setState("closed");
+      // Unmount before a pending lookup can resume and prompt or save.
+      if (event.key === logoutKey) flushSync(() => setState("closed"));
     };
     // A frozen page can miss a logout in another tab. Hide private content
     // before caching and require a fresh authenticated navigation on return.

@@ -5,6 +5,9 @@ import { PassThrough } from "node:stream";
 import { Agent, createServer, request as httpRequest } from "node:http";
 import { connect } from "node:net";
 import { spawnSync } from "node:child_process";
+import { join } from "node:path";
+import Database from "better-sqlite3";
+import { extensionPath } from "@vlcn.io/crsqlite";
 import { Hono } from "hono";
 import { createLinkTitleResolver, htmlTitle, publicAddress } from "../src/link-title.ts";
 import { installApi } from "../src/api.ts";
@@ -473,6 +476,39 @@ test("authenticated metadata route never acquires SQLite, forwards only URL and 
     assert.deepEqual(await res.json(), { title: "Fixture page" });
   }
   assert.deepEqual(resolved, [["https://example.com/", false], ["https://example.com/", false], ["https://example.com/", true]]);
+});
+
+test("saved title refresh only changes the observed link and rejects stale lookups", async t => {
+  const h = await launch(t);
+  const { id: folderId } = await h.json("/folders", "POST", { name: "Reading" });
+  const url = "https://example.com/story";
+  const { id } = await h.json("/items", "POST", { type: "url", content: url, folderId });
+  const path = `/items/${id}`;
+  const patch = { title: "Fetched title", ifLink: { url, title: null } };
+  await h.json(path, "PATCH", { archived: true });
+  const db = new Database(join(h.tmp, "stash-backend"));
+  db.loadExtension(extensionPath);
+  try {
+    db.prepare("UPDATE sync_items SET description=?, article_text=? WHERE id=?").run("Saved description", "Saved article", id);
+    const before = await h.json(path);
+    assert.equal(before.article_text, "Saved article");
+    assert.equal((await h.api(path, "PATCH", { ...patch, content: url })).status, 400);
+    assert.equal((await h.api(path, "PATCH", { ...patch, ifLink: { url } })).status, 400);
+    assert.equal((await h.api(path, "PATCH", { ...patch, ifLink: { url, title: 42 } })).status, 400);
+    await h.json(path, "PATCH", patch);
+    assert.deepEqual(await h.json(path), { ...before, title: patch.title });
+    assert.equal((await h.api(path, "PATCH", { ...patch, title: "Late result" })).status, 409);
+    const changed = url + "-edited";
+    await h.json(path, "PATCH", { content: changed, title: null });
+    assert.equal((await h.api(path, "PATCH", patch)).status, 409);
+    assert.deepEqual(await h.json(path), { ...before, content: changed });
+    db.prepare("UPDATE sync_items SET content=? WHERE id=?").run("legacy-invalid-url", id);
+    assert.equal((await h.api(path, "PATCH", patch)).status, 409);
+    assert.deepEqual(await h.json(path), { ...before, content: null });
+  } finally {
+    db.prepare("SELECT crsql_finalize()").get();
+    db.close();
+  }
 });
 
 test("real metadata route inherits auth, CSRF, body limits and validation; private URL lookup is read-only fallback", async t => {

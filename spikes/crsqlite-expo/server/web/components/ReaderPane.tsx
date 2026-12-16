@@ -3,9 +3,50 @@ import { Checkbox } from "@base-ui/react/checkbox";
 import { Collapsible } from "@base-ui/react/collapsible";
 import { IconCheck, IconChevronRight } from "@tabler/icons-react";
 import type { WebFolder, WebItem } from "../../src/contracts.js";
-import { ItemEditor, ItemReader } from "../items.js";
+import { ItemEditor, ItemReader, safeLink } from "../items.js";
 import { Icon } from "./Icon.js";
 import { Button } from "./controls.js";
+
+type RefreshTitle = (archiveFallback: boolean, setMissed: (missed: boolean) => void) => void;
+
+type TitleLookup = { archives: boolean; label: string } | null;
+
+function LinkTitleRefresh({ busy, url, title, titleLookup, onRefresh }: {
+  busy: boolean;
+  url: string;
+  title: string | null;
+  titleLookup: TitleLookup;
+  onRefresh: RefreshTitle;
+}) {
+  const [missedFor, setMissedFor] = React.useState<{ url: string; title: string | null } | null>(null);
+  const missed = missedFor?.url === url && missedFor.title === title;
+  if (missedFor && !missed) setMissedFor(null);
+  const refreshButton = React.useRef<HTMLButtonElement>(null);
+  const retryButton = React.useRef<HTMLButtonElement>(null);
+  const helpId = React.useId();
+  function setMissed(value: boolean) {
+    if (!value && retryButton.current === document.activeElement)
+      refreshButton.current?.focus({ preventScroll: true });
+    setMissedFor(value ? { url, title } : null);
+  }
+  return <>
+    <Button ref={refreshButton} className="link-title-action" disabled={busy} focusableWhenDisabled
+      onClick={() => onRefresh(false, setMissed)}>
+      {titleLookup && !titleLookup.archives ? titleLookup.label : "Refresh title"}
+    </Button>
+    {missed && !url.split("#")[0].includes("?") && (
+      <div className="w-full">
+        <p className="field-help" id={helpId}>
+          Retrying may share this URL with the Wayback Machine and archive.is. Fragments are not shared. Avoid using archives for sensitive paths.
+        </p>
+        <Button ref={retryButton} className="link-title-action" disabled={busy} focusableWhenDisabled
+          aria-describedby={helpId} onClick={() => onRefresh(true, setMissed)}>
+          {titleLookup?.archives ? titleLookup.label : "Retry with archives"}
+        </Button>
+      </div>
+    )}
+  </>;
+}
 
 /** Persistent and unkeyed: retain the editor's ancestor types and child slot. */
 export function ReaderPane({
@@ -18,10 +59,12 @@ export function ReaderPane({
   loading,
   folders,
   membershipCount,
+  titleLookup,
   onClose,
   onDirty,
   onCancel,
   onSave,
+  onRefreshTitle,
   onEdit,
   onArchive,
   onMembership,
@@ -35,10 +78,12 @@ export function ReaderPane({
   loading: boolean;
   folders: WebFolder[];
   membershipCount: number;
+  titleLookup: TitleLookup;
   onClose: () => void;
   onDirty: (dirty: boolean) => void;
   onCancel: () => void;
   onSave: React.ComponentProps<typeof ItemEditor>["onSave"];
+  onRefreshTitle: RefreshTitle;
   onEdit: () => void;
   onArchive: () => void;
   onMembership: (id: string, present: boolean) => void;
@@ -61,6 +106,7 @@ export function ReaderPane({
           key={editor === "new" ? "new" : selected}
           item={editor === "edit" ? detail : null}
           busy={busy}
+          titleLookupLabel={titleLookup?.label}
           onDirty={onDirty}
           onCancel={onCancel}
           onSave={onSave}
@@ -91,6 +137,16 @@ export function ReaderPane({
                       ? "Archive item"
                       : "Unarchive item"}
                   </Button>
+                  {detail.type === "url" && detail.content && safeLink(detail.content) && (
+                    <LinkTitleRefresh
+                      key={detail.id}
+                      busy={busy}
+                      url={detail.content}
+                      title={detail.title}
+                      titleLookup={titleLookup}
+                      onRefresh={onRefreshTitle}
+                    />
+                  )}
                 </div>
               )
             }

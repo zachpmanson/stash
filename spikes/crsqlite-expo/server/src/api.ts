@@ -54,6 +54,14 @@ function url(value: unknown): string {
     return fail("Use an http(s) URL without credentials");
   }
 }
+function savedLink(value: string | null) {
+  // Native peers may carry legacy unsafe links. Do not expose them as browser URLs.
+  try {
+    return url(value);
+  } catch {
+    return null;
+  }
+}
 // Native reconciliation revives a tombstoned folder if a surviving generation
 // references a live item (add wins). Derive that view without repairs on reads.
 const visibleFolder = `(f.deleted = 0 OR (f.deleted = 1 AND EXISTS (
@@ -82,15 +90,7 @@ const columns =
   "id, type, content, title, description, article_text, created_at, archived_at";
 function item(db: Database.Database, row: ItemRow): WebItem {
   const portable = row.type === "text" || row.type === "url";
-  let content = portable ? row.content : null;
-  // Native peers may carry legacy unsafe links. Do not turn them into browser URLs.
-  if (row.type === "url") {
-    try {
-      content = url(content);
-    } catch {
-      content = null;
-    }
-  }
+  const content = row.type === "url" ? savedLink(row.content) : portable ? row.content : null;
   const imageIdentity = row.type === "image" && db.prepare("SELECT id FROM sync_items WHERE id=? AND media_id=id").get(row.id);
   const available = imageIdentity && manifest(db, row.id);
   const image: WebItem["image"] = imageIdentity ? available ? {
@@ -343,8 +343,19 @@ export function installApi(
   route("patch", "/items/:id", true, (db, req) => {
     const itemId = id(req.params.id);
     const row = requireItem(db, itemId);
-    const data = body(req.body, ["content", "title", "archived"]);
+    const data = body(req.body, ["content", "title", "archived", "ifLink"]);
     if (!Object.keys(data).length) fail();
+    if ("ifLink" in data) {
+      // A title lookup runs outside SQLite. Compare the reader's snapshot in
+      // this write transaction so a late result cannot undo a native edit.
+      const expected = body(data.ifLink, ["url", "title"]);
+      if (Object.keys(data).length !== 2 || !("title" in data)) fail();
+      const expectedUrl = url(expected.url);
+      // The observed title is a precondition, not a write; native titles are not length-limited here.
+      if (expected.title !== null && typeof expected.title !== "string") fail();
+      if (row.type !== "url" || savedLink(row.content) !== expectedUrl || row.title !== expected.title)
+        throw new ApiError(409, "This link changed. Refresh Stash before trying again.");
+    }
     if (row.type !== "url" && row.type !== "text" && !(row.type === "image" && item(db, row).image))
       throw new ApiError(409, "Media is unavailable on the web");
     if (row.type === "image" && "content" in data) fail("Original image bytes are immutable");
