@@ -6,7 +6,7 @@ import { extensionPath } from '@vlcn.io/crsqlite';
 import { XMLParser, XMLValidator } from 'fast-xml-parser';
 import { SCHEMA_SQL } from '../schema.ts';
 import { pathToFileURL } from 'node:url';
-const { canonicalFeedBase, initializeFeeds, feedSettings, renderFeed } = await import(
+const { canonicalFeedBase, initializeFeeds, feedSettings, renderFeed, MAX_FEED_BYTES, cacheFeedArticles } = await import(
   process.env.STASH_TEST_SERVER_ENTRY ? new URL('./feeds.js', pathToFileURL(process.env.STASH_TEST_SERVER_ENTRY)).href : '../src/feeds.ts'
 );
 const base = 'https://feeds.example';
@@ -117,6 +117,99 @@ test('distinct logical membership, active scope, latest 50 and stable ties, plai
   assert.ok(ids.includes('i00')); assert.ok(!ids.includes('i54')); assert.equal(ids.filter(x=>x==='i00').length,1);
   db.exec("DELETE FROM sync_item_folders WHERE item_id='link'"); assert.doesNotMatch(render().xml,/Saved plaintext/);
 });
+test('private Atom carries structured Android articles and images, never unsanitized tags or device media', t => {
+  const {db,item,add,render}=fixture(t);
+  const url='https://reader.example/blog/story?x=1&y=2';
+  item('link',url,10,'url'); add('link');
+  const copy=`<article><h2>Reader &amp; photos</h2><p>Look &lt;here&gt; &amp;amp; now.</p>
+    <img src="./photo.jpg?a=1&amp;b=2" alt="A &amp; B" onerror="evil()">
+    <a href="/next">Next</a><img src="file:///device/private.jpg"><script>secret()</script></article>`;
+  db.prepare('UPDATE sync_items SET article_html=?,description=?,media_id=?').run(copy,'<img src=x> & description','secret-device-id');
+  const version=db.prepare('SELECT crsql_db_version()').pluck().get();
+  const first=render(), entry=parsed(first.xml).entry;
+  assert.equal(entry.link['@_href'],url);
+  assert.equal(entry.content['@_type'],'html');
+  const markup=entry.content['#text'];
+  assert.match(markup, /<h2>Reader &amp; photos<\/h2>/);
+  assert.ok(markup.includes('Look &lt;here&gt; &amp;amp; now.'));
+  assert.ok(markup.includes('&lt;img src=x&gt; &amp; description'));
+  assert.ok(markup.includes('src="https://reader.example/blog/photo.jpg?a=1&amp;b=2" alt="A &amp; B"'));
+  assert.match(markup, /href="https:\/\/reader.example\/next"/);
+  assert.doesNotMatch(markup, /secret|file:|onerror|evil|<script|<img src=x/);
+  assert.doesNotMatch(first.xml, /<img|<script|secret-device-id/);
+  assert.deepEqual(render(true),first);
+  assert.equal(db.prepare('SELECT crsql_db_version()').pluck().get(), version);
+  db.prepare('UPDATE sync_items SET article_html=?,article_text=?').run(copy.replace('evil()', 'discarded()'),'stale copy');
+  assert.deepEqual(render(),first,'discarded changes must not invalidate the feed');
+  db.prepare('UPDATE sync_items SET article_html=?').run(copy.replace('photo.jpg','second.jpg'));
+  const changed=render(), second=parsed(changed.xml).entry;
+  assert.notEqual(changed.etag,first.etag);
+  assert.equal(second.id,entry.id);
+  assert.ok(second.updated > entry.updated);
+  assert.match(second.content['#text'], /second.jpg/);
+});
+
+test('long Android HTML-only saves keep the last paragraph and image beyond Web lookup and token limits', t => {
+  const {db,item,add,render}=fixture(t);
+  item('a','https://example.org/a',1,'url'); add();
+  const html='<p>'+'A long article. '.repeat(18000)+'</p><p>Last paragraph.</p><img src="/end.jpg">';
+  db.prepare('UPDATE sync_items SET article_html=?').run(html);
+  const out=render(), article=parsed(out.xml).entry.content;
+  assert.equal(article['@_type'],'html');
+  assert.ok(article['#text'].endsWith('<p>Last paragraph.</p><img src="https://example.org/end.jpg" />'));
+  assert.deepEqual(render(),out);
+});
+
+test('warm article projections skip parsing until markup or source changes and evict old copies', () => {
+  let calls=0;
+  const project=cacheFeedArticles(() => ({article_text:String(++calls)}));
+  const article=project('<p>A</p>',base);
+  assert.equal(project('<p>A</p>',base),article);
+  assert.equal(calls,1);
+  project('<p>A</p>',base+'/next'); project('<p>B</p>',base);
+  assert.equal(calls,3);
+  for(let n=0;n<100;n++) project(`<p>${n}</p>`,base);
+  assert.notEqual(project('<p>A</p>',base),article);
+});
+
+test('whole-feed budget uses escaped UTF-8, not 12k per article; preserve complete newest entries and stable IDs', t => {
+  const {db,item,folder,add,render}=fixture(t);
+  folder('other');
+  const body='🦆 &<> abc '.repeat(7200);
+  const set=db.prepare('UPDATE sync_items SET article_text=? WHERE id=?');
+  for (let n=1;n<=18;n++) {
+    item(`i${n}`,`https://example.org/${n}`,n,'url'); add(`i${n}`);
+    set.run(n===17?'short':body,`i${n}`);
+  }
+  add('i18','other'); add('i1','other');
+  const result=render(), entries=parsed(result.xml).entry;
+  assert.ok(Buffer.byteLength(result.xml)<=MAX_FEED_BYTES && MAX_FEED_BYTES<2**21);
+  assert.ok(entries.length>5 && entries.length<18);
+  assert.ok(Buffer.byteLength(result.xml)+Buffer.byteLength(body.replaceAll('&','&amp;').replaceAll('<','&lt;').replaceAll('>','&gt;'))>MAX_FEED_BYTES);
+  for (const [index,entry] of entries.entries()) {
+    assert.equal(entry.content['#text']===`https://example.org/${18-index}\n\n${index===1?'short':body}`,true);
+  }
+  const other=renderFeed(db,'other',base);
+  assert.equal(parsed(other.xml).entry[0].id,entries[0].id);
+  assert.equal(render(true).etag,result.etag);
+  set.run('shorter out-of-window copy','i1');
+  assert.equal(render().etag,result.etag);
+  set.run(body+' changed after character 12000','i18');
+  assert.notEqual(render().etag,result.etag);
+});
+
+test('a single exceptionally large legacy text copy is marked, valid and within the XML budget', t => {
+  const {db,item,add,render}=fixture(t);
+  item('link','https://example.org/large',1,'url'); add('link');
+  db.prepare('UPDATE sync_items SET article_text=?').run('🦆&'.repeat(240000));
+  const out=render();
+  assert.ok(Buffer.byteLength(out.xml)<=MAX_FEED_BYTES);
+  assert.ok(Buffer.byteLength(out.xml)>MAX_FEED_BYTES-16384);
+  assert.ok(out.xml.includes('[Truncated]'));
+  assert.ok(!out.xml.includes('\uFFFD'));
+  assert.equal(XMLValidator.validate(out.xml),true);
+});
+
 for (const order of ['tombstone-first','membership-first']) test(`add-wins eligibility and automatic archive/unarchive/delete recovery (${order})`, t => {
   const {db,item,add,render}=fixture(t); item();
   if (order==='tombstone-first') { db.exec('UPDATE sync_folders SET deleted=1'); add(); }

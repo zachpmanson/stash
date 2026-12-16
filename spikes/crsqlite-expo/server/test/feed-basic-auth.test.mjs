@@ -4,6 +4,8 @@ import { createServer } from 'node:net';
 import { once } from 'node:events';
 import { spawn, spawnSync } from 'node:child_process';
 import { writeFile } from 'node:fs/promises';
+import Database from 'better-sqlite3';
+import { extensionPath } from '@vlcn.io/crsqlite';
 import { launch, waitFor } from './web-helpers.mjs';
 
 test('real disposable Caddy Basic boundary and actual feedparser fetcher, no credential URLs', {timeout:30000}, async t=>{
@@ -11,6 +13,12 @@ test('real disposable Caddy Basic boundary and actual feedparser fetcher, no cre
   const {id:f}=await h.json('/folders','POST',{name:'Private feed'});
   const {id:i}=await h.json('/items','POST',{type:'text',content:'Synthetic Basic parser note'});
   await h.json(`/items/${i}/folders/${f}`,'PUT',{present:true});
+  const {id:link}=await h.json('/items','POST',{type:'url',content:'https://article.example/read?first=1&second=2',folderId:f});
+  const db=new Database(h.tmp+'/stash-backend'); db.loadExtension(extensionPath);
+  try {
+    const html='<h2>Android article</h2><p>One &amp; two</p><img src="/picture.png" alt="An image"><script>untrusted()</script>';
+    db.prepare('UPDATE sync_items SET article_html=? WHERE id=?').run(html,link);
+  } finally { db.prepare('SELECT crsql_finalize()').get(); db.close(); }
   const listener=createServer().listen(0,'127.0.0.1'); await once(listener,'listening');
   const port=listener.address().port; await new Promise(r=>listener.close(r));
   const caddy=process.env.CADDY_BIN || 'caddy';
@@ -42,9 +50,12 @@ assert not feed.bozo, str(feed.get('bozo_exception'))
 assert feed.version == 'atom10', feed.version
 assert feed.feed.icon == 'https://feeds.example/assets/favicon.svg'
 assert feed.feed.logo == feed.feed.icon
-assert len(feed.entries) == 1
-assert feed.entries[0].content[0].type == 'text/plain'
-assert feed.entries[0].content[0].value == 'Synthetic Basic parser note'
+assert len(feed.entries) == 2
+bodies={entry.content[0].type:entry.content[0].value for entry in feed.entries}
+assert bodies['text/plain'] == 'Synthetic Basic parser note'
+assert '<h2>Android article</h2>' in bodies['text/html']
+assert 'src="https://article.example/picture.png"' in bodies['text/html']
+assert 'untrusted' not in bodies['text/html']
 print(json.dumps({'version':feed.version,'entries':len(feed.entries)}))`,url,credentials],{encoding:'utf8',timeout:10000});
   assert.equal(reader.status,0,reader.stderr||reader.error?.message);
   assert.equal(JSON.parse(reader.stdout).version,'atom10');

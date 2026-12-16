@@ -392,7 +392,7 @@ test(
         type: "url",
         uri: "https://example.com/native",
         title: "Native link",
-        article_html: "<p>Saved on Android</p>",
+        article_html: '<p>Saved on Android</p><img src="/illustration.jpg" alt="An illustration">',
         created_at: 1,
         folder_ids: [],
       },
@@ -402,9 +402,14 @@ test(
     const nativeCreated = await json("/items/native-created");
     assert.equal(nativeCreated.content, "https://example.com/native");
     assert.deepEqual(nativeCreated.folderIds, [folderId]);
-    assert.match(await (await feed()).text(), /Native link/);
+    const nativeFeed = await (await feed()).text();
+    assert.match(nativeFeed, /Native link/);
+    assert.match(nativeFeed, /<content type="html">&lt;p&gt;Saved on Android&lt;\/p&gt;&lt;img src="https:\/\/example.com\/illustration.jpg"/);
     assert.equal(nativeCreated.article_text, "Saved on Android");
+    assert.equal(nativeCreated.articleHasHtml, true);
+    assert.match(nativeCreated.articleHtmlHash, /^[0-9a-f]{64}$/);
     assert.ok(!("article_html" in nativeCreated));
+    assert.ok(!("articleToken" in nativeCreated));
     const copy = "From the web.\n\n" + "Second paragraph. ".repeat(4000);
     await json("/items/native-created/article", "PATCH", {
       ifRevision: nativeCreated.articleRevision, title: "New headline", article_text: copy,
@@ -414,7 +419,10 @@ test(
     assert.equal(refreshed.title, "New headline");
     assert.equal(refreshed.article_text, copy);
     assert.equal(refreshed.article_html, null);
-    assert.match(await (await feed()).text(), /From the web/);
+    assert.equal((await json("/items/native-created")).articleHtmlHash, undefined);
+    const textFeed = await (await feed()).text();
+    assert.ok(textFeed.includes(copy));
+    assert.doesNotMatch(textFeed, /illustration.jpg/);
     // CRR-applied archives are unavailable; unarchives automatically restore
     // private feeds, without changing identity or requiring a toggle.
     await app.withAppDb(db => db.runAsync('UPDATE sync_folders SET archived_at=123 WHERE id=?', folderId));

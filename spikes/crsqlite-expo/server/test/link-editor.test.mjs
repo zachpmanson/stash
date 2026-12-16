@@ -62,18 +62,21 @@ async function fixture(t, app = false, item = null, folderId = "") {
       const moved = changes.content && new URL(changes.content).href.split("#")[0] !== new URL(item.content).href.split("#")[0];
       if (moved && (item.article_text || item.articleHasHtml) && ifArticleRevision !== item.articleRevision)
         return Response.json({ error: "The article changed. Reload before saving." }, { status: 409 });
-      const { articleHasHtml, ...updated } = { ...item, ...changes };
+      const { articleHasHtml, articleHtmlHash, ...updated } = { ...item, ...changes };
       state.items[0] = moved ? { ...updated, article_text: null, articleRevision: "rev-new-url" } :
         { ...item, ...changes };
       return Response.json({ id: "link" });
     }
     if (url === articlePath && options.method === "PATCH") {
-      const { ifRevision, ...changes } = JSON.parse(options.body);
+      const { ifRevision, articleToken, ...changes } = JSON.parse(options.body);
       const item = state.items[0];
       if (!item) return Response.json({ error: "Not found" }, { status: 404 });
       if (item.articleRevision !== ifRevision) return Response.json({ error: "This link changed" }, { status: 409 });
-      const { articleHasHtml, ...updated } = { ...item, ...changes, articleRevision: `${ifRevision}-updated` };
-      state.items[0] = { ...updated, ...(!changes.article_text && articleHasHtml ? { articleHasHtml } : {}) };
+      if (articleToken && (state.expiredToken || articleToken !== state.result.articleToken || changes.article_text !== state.result.article_text))
+        return Response.json({ error: "The formatted copy is no longer available. Choose Refresh article to fetch it again." }, { status: 409 });
+      const { articleHasHtml, articleHtmlHash, ...updated } = { ...item, ...changes, articleRevision: `${ifRevision}-updated` };
+      state.items[0] = { ...updated, ...(articleToken ? { articleHasHtml: true, articleHtmlHash: state.result.articleHtmlHash } :
+        !changes.article_text && articleHasHtml ? { articleHasHtml, ...(articleHtmlHash ? { articleHtmlHash } : {}) } : {}) };
       return Response.json({ id: "link" });
     }
     if (url === "/api/folders") return Response.json(folderId ? [{ id: folderId, name: "Saved", icon: "📁", created_at: 1, archived_at: null, layout: "list" }] : []);
@@ -329,7 +332,7 @@ for (const [scenario, accept] of [["both", true], ["both", false], ["body", true
     window.confirm = message => { prompts.push(message); return accept; };
     await h.click("Refresh article");
     assert.equal(prompts.length, 1);
-    assert.equal(prompts[0].includes("formatted Android article with plain text"), scenario !== "same body");
+    assert.equal(prompts[0].includes("formatted article with plain text"), scenario !== "same body");
     assert.equal(prompts[0].includes(`Replace the saved title with “${found.title}”`), scenario === "both" || scenario === "same body");
     if (scenario === "placeholder") assert.match(prompts[0], /title will update either way/);
     const changes = {
@@ -340,6 +343,30 @@ for (const [scenario, accept] of [["both", true], ["both", false], ["body", true
     assert.equal(h.readerItem().articleHasHtml, changes.article_text ? undefined : true);
     assert.equal(h.readerItem().article_text, changes.article_text ?? item.article_text);
     assert.equal(h.readerItem().title, changes.title ?? item.title);
+  });
+}
+
+for (const scenario of ["upgrade", "replace formatting", "decline formatting", "same copy", "expired"]) {
+  test(`refresh with unchanged text compares markup and sends only a token for HTML (${scenario})`, async t => {
+    const item = scenario === "upgrade" ? sample : { ...sample, articleHasHtml: true, articleHtmlHash: "original-format" };
+    const h = await fixture(t, true, item);
+    const articleToken = "opaque-reference";
+    const articleHtmlHash = scenario === "same copy" ? item.articleHtmlHash : "new-format";
+    h.state.result = { title: item.title, article_text: item.article_text, articleToken, articleHtmlHash };
+    h.state.expiredToken = scenario === "expired";
+    const prompts = [];
+    window.confirm = message => { prompts.push(message); return scenario !== "decline formatting"; };
+    await h.click("Refresh article");
+    const writes = scenario !== "same copy" && scenario !== "decline formatting";
+    assert.deepEqual(h.nonReads(), [lookup, ...(writes ? [[articlePath, { ifRevision: "rev-1", article_text: item.article_text, articleToken }]] : [])]);
+    assert.deepEqual(prompts, scenario === "upgrade" || scenario === "same copy" ? [] :
+      ["Replace the formatted article with a new formatted copy?"]);
+    if (!writes || scenario === "expired") assert.deepEqual(h.readerItem(), item);
+    else assert.deepEqual(h.readerItem(), { ...item, articleRevision: "rev-1-updated", articleHasHtml: true, articleHtmlHash });
+    assert.match(h.status(), {
+      upgrade: /Article updated/, "replace formatting": /Article updated/, "decline formatting": /Kept the formatted article/,
+      "same copy": /Article already up to date/, expired: /formatted copy is no longer available.*Refresh article/,
+    }[scenario]);
   });
 }
 

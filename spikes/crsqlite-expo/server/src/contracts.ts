@@ -20,6 +20,8 @@ export type WebItem = {
   articlePending?: boolean;
   /** The saved article has a formatted copy; the markup itself is never sent. */
   articleHasHtml?: true;
+  /** Compares formatting without sending the saved markup. URL detail only. */
+  articleHtmlHash?: string;
   articleHasRecipe?: true;
   created_at: number;
   archived_at: number | null;
@@ -32,5 +34,10 @@ export type WebItem = {
   domain?: string | null;
 };
 export type LinkArticle = { title: string | null; article_text: string | null };
+export type LinkArticleResult = LinkArticle & {
+  /** Short-lived, server-side reference; present only for a formatted result. */
+  articleToken?: string;
+  articleHtmlHash?: string;
+};
 export type WebItemPage = { items: WebItem[]; hasMore: boolean };
 export type Created = { id: string };

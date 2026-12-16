@@ -477,7 +477,7 @@ const noArticle = { title: null, article_text: null };
 test("combined resolution gets both fields in one direct fetch, without needing a title for success", async () => {
   for (const [head, title] of [["<title>A field guide</title>", "A field guide"], ["", null], [`<title>${article}</title>`, null]]) {
     const h = fixture([{ html: head + post }, denied]);
-    assert.deepEqual(await h.combined(`${article}#private-note`), { title, article_text: paragraph });
+    assert.deepEqual(await h.combined(`${article}#private-note`), { title, article_text: paragraph, article_html: post });
     assert.deepEqual(urls(h), [article]);
     assert.deepEqual(Object.keys(h.calls[0].opts.headers).sort(), ["Accept", "Accept-Encoding", "User-Agent"]);
     assert.match(h.calls[0].opts.headers.Accept, /text\/plain/);
@@ -487,15 +487,30 @@ test("combined resolution gets both fields in one direct fetch, without needing 
   assert.deepEqual(urls(plain), [article]);
 });
 
+test("article images use the final direct URL or original replay source without fetching subresources", async () => {
+  const html = `<article><p>${paragraph}</p><img src="photo.jpg" onerror="bad()"></article>`;
+  const direct = fixture([redirect("https://reader.example/books/story"), { html }]);
+  const replay = fixture([denied, redirect(waybackReplay), { ...snapshot("Archived"), html }]);
+  const page = await direct.combined(article);
+  assert.match(page.article_html, /src="https:\/\/reader.example\/books\/photo.jpg"/);
+  assert.doesNotMatch(page.article_html, /onerror|bad\(/);
+  assert.match((await replay.combined(article)).article_html, /src="https:\/\/example.com\/photo.jpg"/);
+  const pasted = fixture([{ html }]);
+  assert.match((await pasted.combined(waybackReplay)).article_html, /src="https:\/\/example.com\/photo.jpg"/);
+  assert.deepEqual(urls(pasted), [waybackReplay]);
+  assert.deepEqual(urls(direct), [article, "https://reader.example/books/story"]);
+  assert.deepEqual(urls(replay), [article, wayback, waybackReplay]);
+});
+
 test("combined archives fill vacant fields in order, without replacing an earlier good field", async () => {
   const saved = snapshot("Later title");
   const long = `<title>Later title</title><!-- ${"padding ".repeat(10000)} -->${post}`;
   const fromWayback = fixture([{ html: "<title>Live title</title>" }, redirect(waybackReplay), { ...saved, html: long }]);
-  assert.deepEqual(await fromWayback.combined(article), { title: "Live title", article_text: paragraph });
+  assert.deepEqual(await fromWayback.combined(article), { title: "Live title", article_text: paragraph, article_html: post });
   assert.deepEqual(urls(fromWayback), [article, wayback, waybackReplay]);
 
   const fromBoth = fixture([denied, redirect(waybackReplay), snapshot("First title"), redirect(archiveShort), { ...saved, html: long }]);
-  assert.deepEqual(await fromBoth.combined(article), { title: "First title", article_text: paragraph });
+  assert.deepEqual(await fromBoth.combined(article), { title: "First title", article_text: paragraph, article_html: post });
   assert.deepEqual(urls(fromBoth), [article, wayback, waybackReplay, archiveIs, archiveShort]);
 
   const noBody = fixture([denied, redirect(waybackReplay), snapshot("Only title"), denied]);
@@ -513,7 +528,7 @@ test("combined replay requires a bound capture, public unqueried original, and r
     assert.equal(h.calls.length, 0);
   }
   const pasted = fixture([{ html: `<title>Existing capture</title>${post}` }]);
-  assert.deepEqual(await pasted.combined(waybackReplay), { title: "Existing capture", article_text: paragraph });
+  assert.deepEqual(await pasted.combined(waybackReplay), { title: "Existing capture", article_text: paragraph, article_html: post });
   assert.deepEqual(urls(pasted), [waybackReplay]);
   const blockedCapture = fixture([{ html: `<title>Original</title>${post}`, headers: { "x-archive-orig-cf-mitigated": "challenge" } }, denied, denied]);
   assert.deepEqual(await blockedCapture.combined(waybackReplay), noArticle);
@@ -540,7 +555,7 @@ test("combined rejects challenge, interstitial and incomplete bodies but retains
     assert.deepEqual(urls(h), [article, wayback, archiveIs]);
   }
   const atLimit = fixture([{ html: good }], { maxBytes: Buffer.byteLength(good) });
-  assert.deepEqual(await atLimit.combined(article), { title: "Live title", article_text: paragraph });
+  assert.deepEqual(await atLimit.combined(article), { title: "Live title", article_text: paragraph, article_html: post });
   const partialTitle = fixture([{ html: "<title>Partial ti", stallBody: true }, denied, denied], { timeoutMs: 30 });
   assert.deepEqual(await partialTitle.combined(article), noArticle);
   for (const page of [

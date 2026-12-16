@@ -1,4 +1,5 @@
 import { SAXParser } from "parse5-sax-parser";
+import { articleHtmlTag, renderArticleHtml, MAX_HTML_BYTES, type ArticleHtmlToken } from "./article-html.js";
 
 export const MAX_ARTICLE_INPUT = 1024 * 1024;
 export const MAX_ARTICLE_TEXT = 100_000;
@@ -58,14 +59,18 @@ export function plainArticleText(body: string): string | null {
   return text && text.length <= MAX_ARTICLE_TEXT && /\p{L}/u.test(text) && !isArticleNotice(text.slice(0, 240).split("\n", 1)[0]) ? text : null;
 }
 
-type Frame = { tag: string; rank: number; first: number; prose: number; chars: number; linked: number; blocked: boolean };
+type Frame = { tag: string; rank: number; first: number; htmlFirst: number; prose: number; chars: number; linked: number; blocked: boolean; pictureSrcset?: string };
 type Block = { text: string; before: string };
+type Article = { article_text: string | null; article_html?: string };
 
-function extract(html: string, saved: boolean): string | null {
-  if (!html || html.length > MAX_ARTICLE_INPUT) return null;
+function extract(html: string, saved: boolean, baseUrl?: string, feedBudget?: number): Article {
+  if (!html || html.length > MAX_ARTICLE_INPUT) return { article_text: null };
   const parser = new ArticleParser();
   const frames: Frame[] = [];
   const blocks: Block[] = [];
+  // Capture balanced token ranges alongside the existing text ranges, without
+  // serializing markup or expanding URLs for containers that may not win.
+  const rich: ArticleHtmlToken[] | undefined = baseUrl === undefined ? undefined : [];
   let parts: string[] = [];
   let gap = "";
   let partLinked = 0;
@@ -77,7 +82,7 @@ function extract(html: string, saved: boolean): string | null {
   let chars = 0;
   let prose = 0;
   let linked = 0;
-  let best: { first: number; end: number; rank: number; score: number } | undefined;
+  let best: { first: number; end: number; htmlFirst: number; htmlEnd: number; rooted: boolean; rank: number; score: number } | undefined;
 
   const tick = (n = 0) => {
     if (++tokens > MAX_TOKENS || n > MAX_ATTRIBUTES) { valid = false; parser.stop(); }
@@ -116,14 +121,15 @@ function extract(html: string, saved: boolean): string | null {
     if (readable < (frame.rank >= 2 ? 40 : 90) || linkChars * 2 > length) return;
     const score = readable - linkChars;
     if (!best || frame.rank > best.rank || (frame.rank === best.rank && score > best.score)) {
-      best = { first: frame.first, end, rank: frame.rank, score };
+      const rooted = ["article", "main", "section", "div"].includes(frame.tag);
+      best = { first: frame.first, end, htmlFirst: frame.htmlFirst, htmlEnd: rich?.length ?? 0, rooted, rank: frame.rank, score };
     }
   };
   const open = (tag: string, rank: number, blocked: boolean) => {
     if (frames.length === MAX_DEPTH) { valid = false; parser.stop(); return; }
     if (blocked) blockedAt = frames.length;
     if (tag === "a" && blockedAt < 0) links++;
-    frames.push({ tag, rank, first: blocks.length, prose, chars, linked, blocked });
+    frames.push({ tag, rank, first: blocks.length, htmlFirst: rich?.length ?? 0, prose, chars, linked, blocked });
   };
   const close = (index: number) => {
     while (frames.length > index) {
@@ -132,6 +138,10 @@ function extract(html: string, saved: boolean): string | null {
       if (frame.blocked || blockedAt >= 0) continue;
       if (frame.tag === "a") links--;
       if (BLOCK.has(frame.tag)) flush();
+      if (rich) {
+        const end = articleHtmlTag(frame.tag);
+        if (end) rich.push({ end });
+      }
       if (!saved && frame.rank >= 0) consider(frame);
     }
   };
@@ -158,7 +168,17 @@ function extract(html: string, saved: boolean): string | null {
     }
     if (NOISE.test(hint)) excluded = true;
 
-    // Common omitted HTML end tags. Never search through a suppressed subtree.
+    // Common omitted HTML end tags. Don't close a cell/list item in an outer
+    // table/list when a second one is nested inside it.
+    if (tag === "dt" || tag === "dd" || tag === "td" || tag === "th" || tag === "tr") {
+      const definition = tag === "dt" || tag === "dd";
+      const boundary = definition ? "dl" : tag === "tr" ? "table" : "tr";
+      const peers = definition ? ["dt", "dd"] : tag === "tr" ? ["tr"] : ["th", "td"];
+      for (let i = frames.length - 1; i >= 0; i--) {
+        if (frames[i].tag === boundary) break;
+        if (peers.includes(frames[i].tag)) { close(i); break; }
+      }
+    }
     if (BLOCK.has(tag)) {
       for (let i = frames.length - 1; i >= 0; i--) {
         if (frames[i].tag === "p" || (tag === "li" && frames[i].tag === "li")) { close(i); break; }
@@ -166,7 +186,12 @@ function extract(html: string, saved: boolean): string | null {
       }
     }
     if (excluded) {
-      if (BLOCK.has(tag) || ["aside", "footer", "nav"].includes(tag)) flush();
+      if (BLOCK.has(tag) || ["aside", "footer", "nav"].includes(tag)) {
+        const before = blocks.length;
+        const hadBreak = gap === "\n";
+        flush();
+        if (blocks.length !== before || hadBreak) rich?.push({ boundary: true });
+      }
       if (!VOID.has(tag) && !(selfClosing && (tag === "svg" || tag === "math"))) open(tag, -1, true);
       return;
     }
@@ -176,6 +201,20 @@ function extract(html: string, saved: boolean): string | null {
       const rank = articleBody || STORY.test(hint) ? 4 : tag === "article" ? 3 : tag === "main" ? 2 :
         tag === "div" || tag === "section" ? 1 : -1;
       open(tag, rank, false);
+    }
+    if (rich && valid) {
+      const parent = frames.at(-1);
+      if (parent?.tag === "picture") {
+        if (tag === "source") {
+          const set = attrs.find(a => a.name === "srcset" && !a.namespace && !a.prefix)?.value;
+          if (set && set.length <= 8192) parent.pictureSrcset ??= set;
+        } else if (tag === "img" && parent.pictureSrcset) {
+          attrs = [...attrs, { name: "srcset", value: parent.pictureSrcset }];
+          parent.pictureSrcset = undefined;
+        }
+      }
+      const allowed = articleHtmlTag(tag);
+      if (allowed) rich.push({ tag: allowed, attrs: allowed === "a" || allowed === "img" ? attrs : undefined });
     }
   });
   parser.on("endTag", ({ tagName: tag }) => {
@@ -189,14 +228,15 @@ function extract(html: string, saved: boolean): string | null {
     const part = normalizeInline(text);
     if (links) partLinked += part.trim().length;
     parts.push(part);
+    rich?.push({ text });
   });
   parser.on("comment", () => tick());
   parser.on("doctype", () => tick());
-  if (!parser.scan(html) || !valid) return null;
+  if (!parser.scan(html) || !valid) return { article_text: null };
   close(0);
   flush();
-  if (!saved) consider({ tag: "", rank: 0, first: 0, prose: 0, chars: 0, linked: 0, blocked: false });
-  if (!saved && (blockedPage || !best)) return null;
+  if (!saved) consider({ tag: "", rank: 0, first: 0, htmlFirst: 0, prose: 0, chars: 0, linked: 0, blocked: false });
+  if (!saved && (blockedPage || !best)) return { article_text: null };
   const first = best?.first ?? 0;
   const end = best?.end ?? blocks.length;
   const output: string[] = [];
@@ -204,18 +244,48 @@ function extract(html: string, saved: boolean): string | null {
   for (let i = first; i < end; i++) {
     const { text, before } = blocks[i];
     size += text.length + (i === first ? 0 : before.length);
-    if (size > MAX_ARTICLE_TEXT) return null;
+    if (size > (feedBudget ?? MAX_ARTICLE_TEXT)) return { article_text: null };
     if (i !== first) output.push(before);
     output.push(text);
   }
-  return output.join("") || null;
+  const article_text = output.join("") || null;
+  if (rich && baseUrl !== undefined && (saved || article_text)) {
+    // Android reads documentElement when parsing a fragment. Without a single
+    // root its text and listening paths can stop after the first sibling.
+    const wrap = !saved && !best?.rooted;
+    const budget = feedBudget ?? MAX_HTML_BYTES;
+    const fragment = renderArticleHtml(rich, best?.htmlFirst ?? 0, best?.htmlEnd ?? rich.length, baseUrl, !!article_text,
+      budget - (wrap ? "<article></article>".length : 0));
+    if (fragment) {
+      const article_html = wrap ? `<article>${fragment}</article>` : fragment;
+      // Feed markup is rebuilt from already selected content. New native
+      // copies additionally must match the exact text used for confirmation.
+      if (feedBudget || savedArticleText(article_html) === article_text) return { article_text, article_html };
+    }
+  }
+  return { article_text };
 }
 
 export function htmlArticleText(html: string): string | null {
-  return extract(html, false);
+  return extract(html, false).article_text;
 }
 
 /** Saved Android content is already selected; keep short fragments and siblings. */
 export function savedArticleText(html: string): string | null {
-  return extract(html, true);
+  return extract(html, true).article_text;
+}
+
+/** Sanitize an already-selected saved article fragment, not a plain-text field. */
+export function savedArticleHtml(html: string, baseUrl: string): string | null {
+  return extract(html, true, baseUrl).article_html ?? null;
+}
+
+/** Stored Android bodies aren't limited by the Web lookup/token text ceiling. */
+export function feedArticle(html: string, baseUrl: string, budget: number): Article {
+  return extract(html, true, baseUrl, budget);
+}
+
+/** Extract text and, when possible, safe HTML from the same winning container. */
+export function htmlArticle(html: string, baseUrl: string): Article {
+  return extract(html, false, baseUrl);
 }

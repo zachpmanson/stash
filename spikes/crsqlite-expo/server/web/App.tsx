@@ -13,7 +13,7 @@ import {
 import { useLayoutPreference } from "./hooks/useLayoutPreference.js";
 export { readRoute, routeUrl } from "./hooks/useWebRoute.js";
 import type {
-  LinkArticle,
+  LinkArticleResult,
   WebFolder as Folder,
   WebItem as Item,
   WebItemPage,
@@ -390,31 +390,35 @@ export function App({ onLogout }: { onLogout: () => void }) {
     void withMutation(async () => {
       setRefreshingArticle(true);
       try {
-        const result = await request<LinkArticle>("/link-article", "POST", { url });
+        const result = await request<LinkArticleResult>("/link-article", "POST", { url });
         if (!mounted.current) return;
         const foundTitle = result.title?.trim().slice(0, 500);
         const usableTitle = foundTitle && foundTitle !== placeholder ? foundTitle : undefined;
         const usableBody = result.article_text?.trim() ? result.article_text : undefined;
+        const { articleToken, articleHtmlHash } = result;
+        const sameHtml = Boolean(articleToken && articleHtmlHash && articleHtmlHash === detail.articleHtmlHash);
         let title = usableTitle === observedTitle ? undefined : usableTitle;
-        let article_text = usableBody === observedBody ? undefined : usableBody;
+        let article_text = usableBody === observedBody && (!articleToken || sameHtml) ? undefined : usableBody;
         let kept = "";
         const confirmTitle = title && observedTitle?.trim() &&
           observedTitle !== placeholder && safeLink(observedTitle) !== canonicalUrl;
-        const confirmBody = article_text && detail.articleHasHtml;
+        const confirmBody = article_text && detail.articleHasHtml && !sameHtml;
+        const replacement = articleToken ? "a new formatted copy" : "plain text";
         if (confirmTitle && confirmBody) {
-          if (!window.confirm(`Replace the saved title with “${title}” and the formatted Android article with plain text?`)) {
+          if (!window.confirm(`Replace the saved title with “${title}” and the formatted article with ${replacement}?`)) {
             title = article_text = undefined;
             kept = "Kept the saved title and formatted article.";
           }
         } else if (confirmTitle) {
-          const bodyNote = article_text ? " The article text will update either way." : "";
+          const bodyNote = !article_text ? "" : articleToken
+            ? " A formatted copy will be saved either way." : " The article text will update either way.";
           if (!window.confirm(`Replace the saved title with “${title}”?${bodyNote}`)) {
             title = undefined;
             kept = "Kept the saved title.";
           }
         } else if (confirmBody) {
           const titleNote = title ? " The title will update either way." : "";
-          if (!window.confirm(`Replace the formatted Android article with plain text?${titleNote}`)) {
+          if (!window.confirm(`Replace the formatted article with ${replacement}?${titleNote}`)) {
             article_text = undefined;
             kept = "Kept the formatted article.";
           }
@@ -434,13 +438,13 @@ export function App({ onLogout }: { onLogout: () => void }) {
           await request(`/items/${encodeURIComponent(id)}/article`, "PATCH", {
             ifRevision,
             ...(title ? { title } : {}),
-            ...(article_text ? { article_text } : {}),
+            ...(article_text ? { article_text, ...(articleToken ? { articleToken } : {}) } : {}),
           });
         } catch (cause) {
           if (!(cause instanceof ApiResponseError) || (cause.status !== 404 && cause.status !== 409)) throw cause;
           if (!mounted.current) return;
           const latest = await refresh();
-          if (mounted.current && latest) setNotice(changed);
+          if (mounted.current && latest) setNotice(latest.articleRevision !== ifRevision ? changed : cause.message);
           return;
         }
         if (!mounted.current) return;

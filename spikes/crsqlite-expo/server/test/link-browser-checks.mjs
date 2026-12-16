@@ -159,6 +159,16 @@ export async function linkEditorChecks({ evaluate, cdp, click, waitFor, json, ba
   await waitFor(() => evaluate(`document.querySelector('.feedback').textContent.includes('Article already up to date.')`));
   assert.equal(await evaluate(`window.linkPatchCalls.length`), 1);
 
+  // A stale formatted lookup with identical text must try the token and never fall back to plaintext.
+  const articleToken = 'synthetic-stale-token';
+  await evaluate(`window.linkResult=${JSON.stringify({ ...article, articleToken, articleHtmlHash: 'a'.repeat(64) })}`);
+  await click('Refresh article');
+  await waitFor(() => evaluate(`document.querySelector('.feedback').textContent.includes('The formatted copy is no longer available')`));
+  assert.deepEqual(await evaluate(`window.linkPatchCalls.slice(1)`), [
+    { url: `/api/items/${refreshId}/article`, body: { ifRevision: after.articleRevision, article_text: article.article_text, articleToken } },
+  ]);
+  assert.deepEqual(await json(`/items/${refreshId}`), after);
+
   // Declining removal of the old article keeps the changed URL in the editor.
   await click('Edit item');
   await waitFor(() => evaluate(`!!document.querySelector('textarea[name=content]')`));
@@ -170,7 +180,7 @@ export async function linkEditorChecks({ evaluate, cdp, click, waitFor, json, ba
   assert.equal(await evaluate(`document.querySelector('textarea[name=content]').value`), changedUrl);
   assert.match(await evaluate(`window.editPrompts.join('')`), /remove the saved article/);
   assert.equal(await evaluate(`window.editPrompts.length`), 1);
-  assert.equal(await evaluate(`window.linkPatchCalls.length`), 1);
+  assert.equal(await evaluate(`window.linkPatchCalls.length`), 2);
   await evaluate(`window.confirm=window.linkOriginalConfirm`);
   await confirm(() => click('Cancel'), true);
   await waitFor(() => evaluate(`!document.querySelector('.reader form')`));
@@ -193,7 +203,7 @@ export async function linkEditorChecks({ evaluate, cdp, click, waitFor, json, ba
   assert.equal(await evaluate(`window.releaseLink();window.linkGate=null;
     window.dispatchEvent(new StorageEvent('storage',{key:'stash.logout'}));
     document.querySelector('[role=status]')?.textContent`), 'Logged out of Stash.');
-  assert.deepEqual(await evaluate(`new Promise(resolve=>setTimeout(()=>resolve([window.lateConfirms,window.linkPatchCalls.length]),0))`), [0, 1]);
+  assert.deepEqual(await evaluate(`new Promise(resolve=>setTimeout(()=>resolve([window.lateConfirms,window.linkPatchCalls.length]),0))`), [0, 2]);
   await evaluate(`window.fetch=window.linkOriginalFetch;window.confirm=window.linkOriginalConfirm`);
-  console.log("PASS link creation and refresh: direct save and pending status, disclosed automatic fallback in one read-only lookup, persisted guarded title/body refresh, no write on miss/no-op, declined URL-change safeguards, focus and no late confirmation or PATCH after cross-tab logout");
+  console.log("PASS link creation and refresh: direct save and pending status, disclosed automatic fallback in one read-only lookup, persisted guarded title/body refresh, no write on miss/no-op or stale formatting token, declined URL-change safeguards, focus and no late confirmation or PATCH after cross-tab logout");
 }

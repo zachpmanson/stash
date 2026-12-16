@@ -2,9 +2,9 @@ import { Resolver } from "node:dns/promises";
 import { isIP } from "node:net";
 import { request as httpRequest, type IncomingHttpHeaders } from "node:http";
 import { request as httpsRequest } from "node:https";
-import ipaddr from "ipaddr.js";
+import { publicAddress } from "./public-address.js";
 import { SAXParser } from "parse5-sax-parser";
-import { MAX_ARTICLE_INPUT, htmlArticleText, isArticleNotice, plainArticleText } from "./article-text.js";
+import { MAX_ARTICLE_INPUT, htmlArticle, isArticleNotice, plainArticleText } from "./article-text.js";
 import type { LinkArticle } from "./contracts.js";
 
 type Address = { address: string; family: 4 | 6 };
@@ -15,17 +15,7 @@ const WAYBACK_DEADLINE_MS = 10000;
 const WAYBACK_HOST = "web.archive.org";
 const ARCHIVE_IS_HOST = "archive.is";
 
-export function publicAddress(value: string): boolean {
-  if (!ipaddr.isValid(value) || value.includes("%")) return false;
-  const address = ipaddr.parse(value);
-  // Reject mapped/translated/tunnel addresses rather than interpreting embedded IPs.
-  if (address.range() !== "unicast") return false;
-  if (address.kind() === "ipv6") {
-    return address.match(ipaddr.parseCIDR("2000::/3")) &&
-      !["2001::/23", "2001:db8::/32", "2002::/16", "3fff::/20"].some(cidr => address.match(ipaddr.parseCIDR(cidr)));
-  }
-  return !["192.0.0.0/24", "192.88.99.0/24"].some(cidr => address.match(ipaddr.parseCIDR(cidr)));
-}
+export { publicAddress };
 
 function target(value: string): URL {
   const url = new URL(value);
@@ -228,28 +218,30 @@ function isArchiveInterstitial(title: string): boolean {
 }
 
 type Page = { body: string; html: boolean; complete: boolean };
-const miss = (): LinkArticle => ({ title: null, article_text: null });
+// Internal only: the browser gets a short-lived handle, never the markup.
+export type ResolvedArticle = LinkArticle & { article_html?: string };
+const miss = (): ResolvedArticle => ({ title: null, article_text: null });
 
-function pageFields(page: Page, combined: boolean, archive: boolean): LinkArticle {
+function pageFields(page: Page, combined: boolean, archive: boolean, base: string): ResolvedArticle {
   if (!page.html) return { title: null, article_text: page.complete ? plainArticleText(page.body) : null };
   const { title, documentTitle } = readHtmlTitle(page.body, combined);
   const invalid = (value: string | null) => value && (isChallengeTitle(value) ||
     (archive && isArchiveInterstitial(value)) || (combined && isArticleNotice(value)));
   if (combined && invalid(documentTitle)) return miss();
   return { title: invalid(title) ? null : title,
-    article_text: combined && page.complete ? htmlArticleText(page.body) : null };
+    ...(combined && page.complete ? htmlArticle(page.body, base) : { article_text: null }) };
 }
 
 /** Four concurrent lookups across both modes, with a deadline per source. */
 export function createLinkResolvers(deps: Dependencies = {}) {
   let active = 0;
-  async function lookup(start: URL, original: URL, combined: boolean, onPublic?: () => void, replay?: Replay): Promise<LinkArticle> {
+  async function lookup(start: URL, original: URL, combined: boolean, onPublic?: () => void, replay?: Replay): Promise<ResolvedArticle> {
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), deps.timeoutMs ?? replay?.timeoutMs ?? DEADLINE_MS);
     // The race also bounds an injected/unresponsive DNS implementation; production
     // DNS is cancelled on abort, and Node destroys an in-flight HTTP request.
     const aborted = new Promise<never>((_, reject) => controller.signal.addEventListener("abort", () => reject(new Error("Link lookup timed out")), { once: true }));
-    let readPartial: (() => LinkArticle) | undefined;
+    let readPartial: (() => ResolvedArticle) | undefined;
     try {
       return await Promise.race([(async () => {
         let url = target(start.href);
@@ -303,7 +295,7 @@ export function createLinkResolvers(deps: Dependencies = {}) {
                 const charset = /charset\s*=\s*["']?([^\s;"']+)/i.exec(contentType)?.[1] ?? "utf-8";
                 return { body: new TextDecoder(charset).decode(buffer.subarray(0, end)), html, complete };
               };
-              if (combined && html) readPartial = () => pageFields(read(false), combined, archive);
+              if (combined && html) readPartial = () => pageFields(read(false), combined, archive, url.href);
               const finish = (complete: boolean) => {
                 if (finished) return;
                 finished = true;
@@ -338,7 +330,16 @@ export function createLinkResolvers(deps: Dependencies = {}) {
             url = target(next.href);
             continue;
           }
-          return pageFields(result, combined, archive);
+          // Identity replays contain the original site's relative URLs, not
+          // resources relative to the archive's snapshot lookup endpoint.
+          let base = replay ? original.href : url.href;
+          if (pastedCapture && url.hostname === WAYBACK_HOST) {
+            const embedded = /^\/web\/\d{14}id_\/(https?:\/\/.+)$/.exec(url.pathname);
+            if (embedded) {
+              try { base = target(embedded[1]).href; } catch { base = ""; }
+            }
+          }
+          return pageFields(result, combined, archive, base);
         }
         return miss();
       })(), aborted]);
@@ -353,17 +354,20 @@ export function createLinkResolvers(deps: Dependencies = {}) {
     }
   }
 
-  async function resolve(value: string, combined: boolean, archiveFallback: boolean): Promise<LinkArticle> {
+  async function resolve(value: string, combined: boolean, archiveFallback: boolean): Promise<ResolvedArticle> {
     const fields = miss();
     if (active >= 4) return fields;
     active++;
     try {
       const original = target(value);
       let isPublic = false;
-      const merge = ({ title, article_text }: LinkArticle) => {
+      const merge = ({ title, article_text, article_html }: ResolvedArticle) => {
         // A URL placeholder isn't a resolved title, even inside a title tag.
         if (title !== value.slice(0, 500) && (!combined || title !== original.href.slice(0, 500))) fields.title ??= title;
-        fields.article_text ??= article_text;
+        if (!fields.article_text && article_text) {
+          fields.article_text = article_text;
+          if (article_html) fields.article_html = article_html;
+        }
       };
       const done = () => combined ? fields.article_text !== null : fields.title !== null;
       merge(await lookup(original, original, combined, () => { isPublic = true; }));
@@ -386,7 +390,7 @@ export function createLinkResolvers(deps: Dependencies = {}) {
   return {
     resolveLinkTitle: async (value: string, archiveFallback = false): Promise<string> =>
       (await resolve(value, false, archiveFallback)).title ?? value.slice(0, 500),
-    resolveLinkArticle: (value: string): Promise<LinkArticle> => resolve(value, true, true),
+    resolveLinkArticle: (value: string): Promise<ResolvedArticle> => resolve(value, true, true),
   };
 }
 

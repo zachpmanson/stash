@@ -9,7 +9,7 @@ import { FeedError, feedSettings, renderFeed } from "./feeds.js";
 import { manifest } from "./media-store.js";
 import { folderIcon } from "./folder-icon.js";
 import { resolveLinkArticle, resolveLinkTitle } from "./link-title.js";
-import { articleDetail, articleJobs, articleSnapshot } from "./article-store.js";
+import { articleDetail, articleJobs, articleSnapshot, articleTokens } from "./article-store.js";
 import { MAX_ARTICLE_TEXT } from "./article-text.js";
 
 class ApiError extends Error {
@@ -145,6 +145,7 @@ export function installApi(
   { article = resolveLinkArticle, background = true } = {},
 ) {
   const jobs = articleJobs(cache, notify, article);
+  const tokens = articleTokens();
   const router = new Hono();
   router.use("*", async (c, next) => {
     c.header("Cache-Control", "no-store");
@@ -194,7 +195,8 @@ export function installApi(
     let payload: unknown;
     try { payload = await c.req.json(); }
     catch { throw new ApiError(400, "Invalid JSON"); }
-    return c.json(await article(url(body(payload, ["url"]).url)), 201);
+    const value = url(body(payload, ["url"]).url);
+    return c.json(tokens.preview(value, await article(value)), 201);
   });
   function route(
     method: "get" | "post" | "patch" | "put",
@@ -361,23 +363,31 @@ export function installApi(
   });
   route("patch", "/items/:id/article", true, (db, req) => {
     const row = requireItem(db, id(req.params.id));
-    const data = body(req.body, ["ifRevision", "title", "article_text"]);
+    const data = body(req.body, ["ifRevision", "title", "article_text", "articleToken"]);
     const revision = text(data.ifRevision, 64);
     if (!revision || !/^[0-9a-f]{64}$/.test(revision)) fail();
-    if (row.type !== "url" || !savedLink(row.content) || articleSnapshot(db, row).revision !== revision)
+    const link = savedLink(row.content);
+    if (row.type !== "url" || !link || articleSnapshot(db, row).revision !== revision)
       throw new ApiError(409, "This link changed. Refresh Stash before trying again.");
     if (!("title" in data || "article_text" in data)) fail();
+    const copy = "article_text" in data ? text(data.article_text, MAX_ARTICLE_TEXT) : null;
+    if ("article_text" in data && !copy?.trim()) fail();
+    let html: string | null = null;
+    if ("articleToken" in data) {
+      const token = text(data.articleToken, 64);
+      if (!token || !copy) return fail();
+      html = tokens.html(token, link, copy) ?? null;
+      if (!html) throw new ApiError(409, "The formatted copy is no longer available. Choose Refresh article to fetch it again.");
+    }
     if ("title" in data) {
       const title = text(data.title, 500);
       if (!title?.trim()) fail();
       db.prepare("UPDATE sync_items SET title=? WHERE id=?").run(title, row.id);
     }
-    if ("article_text" in data) {
-      const copy = text(data.article_text, MAX_ARTICLE_TEXT);
-      if (!copy?.trim()) fail();
-      // Android reads HTML first. Only a successful, guarded body replacement
-      // retires the old markup; title-only updates leave it intact.
-      db.prepare("UPDATE sync_items SET article_text=?, article_html=NULL WHERE id=?").run(copy, row.id);
+    if (copy !== null) {
+      // Android reads HTML first. Replace text and markup together; the
+      // tokenless contract still replaces with plaintext, not stale markup.
+      db.prepare("UPDATE sync_items SET article_text=?, article_html=? WHERE id=?").run(copy, html, row.id);
     }
     return { id: row.id };
   });
