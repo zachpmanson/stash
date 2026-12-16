@@ -1,0 +1,28 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>Save to Stash settings</title>
+    <link rel="stylesheet" href="options.css">
+    <script defer src="options.js"></script>
+  </head>
+  <body>
+    <main>
+      <h1>Save to Stash</h1>
+      <p>Use Firefox’s sign-in prompt for Stash. Then return here to load your active folders and choose where the toolbar button saves links.</p>
+      <p>
+        <button id="sign-in" type="button">Sign in to Stash</button>
+        <button id="load" type="button">Load folders</button>
+      </p>
+      <form id="settings">
+        <label for="folder">Default folder</label>
+        <select id="folder" required disabled>
+          <option value="">Load folders first</option>
+        </select>
+        <button id="save-default" type="submit" disabled>Set default</button>
+      </form>
+      <p id="status" role="status"></p>
+    </main>
+  </body>
+</html>
