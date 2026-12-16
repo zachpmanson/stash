@@ -168,14 +168,40 @@ function saveStatus(result) {
   throw new Error(UNKNOWN_SAVE);
 }
 
-async function report(tabId, state, message) {
+// Runs in the clicked tab, not Stash. The page can observe DOM changes, so
+// never include the folder name, extension URL or any other private data here.
+function showSavedToast(url) {
+  if (location.href !== url || document.hidden || document.contentType !== "text/html" || !document.body) return false;
+  const toast = document.createElement("div");
+  toast.setAttribute("role", "status");
+  toast.style.cssText = `all: initial; position: fixed; top: 16px; right: 16px; z-index: 2147483647;
+    pointer-events: none; padding: 10px 16px; border-radius: 10px; background: #16161c;
+    color: white; box-shadow: 0 2px 12px #0004; font: 600 14px/20px system-ui, sans-serif;`;
+  document.body.append(toast);
+  toast.textContent = "✓ Saved to Stash";
+  setTimeout(() => toast.remove(), 2400);
+  return true;
+}
+
+async function report(tabId, state, message, savedUrl) {
   const badge = { busy: "…", saved: "✓", error: "!" }[state];
   const color = { busy: "#46576b", saved: "#17663c", error: "#a22929" }[state];
+  // Firefox blocks injection on some pages (e.g. its PDF viewer). Fall back
+  // to a system notification there, without turning a saved link into an error.
+  let shown = false;
+  if (state === "saved") {
+    try {
+      const [result] = await browser.scripting.executeScript({
+        target: { tabId, frameIds: [0] }, func: showSavedToast, args: [savedUrl]
+      });
+      shown = result?.result === true;
+    } catch { /* Restricted, closed or navigated tab. */ }
+  }
   await Promise.allSettled([
     browser.action.setBadgeText({ tabId, text: badge }),
     browser.action.setBadgeBackgroundColor({ tabId, color }),
     browser.action.setTitle({ tabId, title: `Save to Stash — ${message}` }),
-    ...(state === "busy" ? [] : [browser.notifications.create("stash-save-status", {
+    ...(state === "busy" || shown ? [] : [browser.notifications.create("stash-save-status", {
       type: "basic", iconUrl: browser.runtime.getURL("stash.svg"), title: "Save to Stash", message
     })])
   ]);
@@ -215,7 +241,7 @@ async function onSave(tab) {
       saveStatus(await request("save", { ...item, folderId: target.id }));
       return target;
     });
-    await report(tab.id, "saved", `Saved to ${folder.name}.`);
+    await report(tab.id, "saved", `Saved to ${folder.name}.`, tab.url);
   } catch (error) {
     await report(tab.id, "error", error.message || "Couldn't save. Check Stash before trying again.");
   } finally {

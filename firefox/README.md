@@ -24,8 +24,9 @@ requires a Mozilla-signed XPI; the local build does not sign or publish anything
 3. Return to settings, choose **Load folders**, select an active folder, and
    choose **Set default**.
 4. On any HTTP(S) page you want to save, click the toolbar button once. A **✓**
-   badge and notification confirm success; **!** indicates an error. Hover over
-   the toolbar icon to read status if system notifications are disabled.
+   badge and brief **Saved to Stash** toast confirm success. If Firefox cannot
+   display the toast on that page, the extension requests a system notification
+   instead. **!** indicates an error. Hover over the toolbar icon for details.
 
 If the default goes away or is archived, choose another one in settings. If
 access expires, sign in again and click again; logging in does not retry a save.
@@ -56,6 +57,9 @@ against the production origin in the test profile.
   (`activeTab`). It sends those two fields (and the selected folder ID) only to
   Stash. No analytics, all-sites access, or private-window support. Extension
   storage contains only the locally selected default folder ID.
+- After a confirmed save, the add-on uses `activeTab` to display a temporary,
+  non-interactive message on the original page. The page can observe that this
+  happened. The message does not include the folder name or any Stash data.
 - A short-lived, add-on-created tab at the fixed Stash origin makes same-origin
   requests using Firefox’s existing login in the default container. The add-on
   never reads credentials or sends them itself. It refuses redirects for API

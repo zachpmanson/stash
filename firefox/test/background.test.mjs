@@ -26,9 +26,9 @@ function event() {
 }
 
 function harness({ defaultFolderId = "active", docURL = root, createdURL = root,
-  createdStatus = "complete", hostGranted = true } = {}) {
+  createdStatus = "complete", hostGranted = true, sourceURL = tab.url, blocked = false } = {}) {
   const calls = { requests: [], creates: [], removes: [], titles: [], badges: [], notices: [], injections: [],
-    permissionChecks: [], options: 0 };
+    permissionChecks: [], options: 0, toasts: [] };
   const held = new Map();
   let nextId = 9;
   let now = 0;
@@ -66,6 +66,19 @@ function harness({ defaultFolderId = "active", docURL = root, createdURL = root,
     scripting: {
       executeScript: async ({ target, func, args }) => {
         calls.injections.push({ tabId: target.tabId, frameIds: [...target.frameIds] });
+        if (target.tabId === tab.id) {
+          if (blocked) throw Error("Page does not permit injection");
+          const invokeToast = runInNewContext(`(${func.toString()})`, {
+            location: new URL(sourceURL),
+            document: {
+              contentType: "text/html",
+              createElement: () => ({ style: {}, setAttribute() {}, remove() { calls.toasts.pop(); } }),
+              body: { append: node => calls.toasts.push(node) }
+            },
+            setTimeout: fn => { calls.dismiss = fn; }
+          });
+          return [{ frameId: 0, result: invokeToast(...args) }];
+        }
         const invoke = runInNewContext(`(${func.toString()})`, {
           URL, AbortController, setTimeout, clearTimeout,
           location: new URL(docURL),
@@ -117,7 +130,7 @@ function plain(value) { return JSON.parse(JSON.stringify(value)); }
 
 const expectedTitle = "The <real> title";
 
-test("manifest scopes injection to the fixed host and discloses URL and title transmission", () => {
+test("manifest scopes persistent access to Stash and discloses URL and title transmission", () => {
   assert.deepEqual(manifest.host_permissions, [`${origin}/*`]);
   assert.ok(manifest.permissions.includes("activeTab"));
   assert.ok(!manifest.permissions.some(permission => ["tabs", "cookies", "webRequest"].includes(permission)));
@@ -136,10 +149,15 @@ test("one click sends one same-origin JSON save in the owned Stash tab", async (
   assert.deepEqual(h.calls.requests.map(r => [r.method, r.url]), [
     ["GET", `${origin}/api/folders`], ["POST", `${origin}/api/items`]
   ]);
-  assert.deepEqual(h.calls.injections, [{ tabId: 9, frameIds: [0] }, { tabId: 9, frameIds: [0] }]);
+  assert.deepEqual(h.calls.injections, [
+    { tabId: 9, frameIds: [0] }, { tabId: 9, frameIds: [0] }, { tabId: tab.id, frameIds: [0] }
+  ]);
   assert.deepEqual(h.calls.removes, [9]);
   assert.equal(h.browser.tabs.onUpdated.count, 0);
-  assert.equal(h.calls.notices.at(-1), "Saved to Reading.");
+  assert.equal(h.calls.toasts[0].textContent, "✓ Saved to Stash");
+  h.calls.dismiss();
+  assert.equal(h.calls.toasts.length, 0);
+  assert.deepEqual(h.calls.notices, [], "no duplicate system notification");
   assert.equal(h.calls.badges.at(-1), "✓");
   for (const { mode, credentials, referrerPolicy, redirect, cache } of h.calls.requests) {
     assert.deepEqual({ mode, credentials, referrerPolicy, redirect, cache }, {
@@ -151,6 +169,17 @@ test("one click sends one same-origin JSON save in the owned Stash tab", async (
   assert.deepEqual(JSON.parse(h.writes()[0].body), {
     type: "url", content: tab.url, title: expectedTitle, folderId: "active"
   });
+});
+
+test("a restricted or navigated tab falls back to system notification without retrying the save", async () => {
+  for (const options of [{ blocked: true }, { sourceURL: tab.url + "-changed" }]) {
+    const h = harness(options);
+    await h.click();
+    assert.equal(h.calls.toasts.length, 0);
+    assert.deepEqual(h.calls.notices, ["Saved to Reading."]);
+    assert.equal(h.calls.badges.at(-1), "✓");
+    assert.equal(h.writes().length, 1);
+  }
 });
 
 test("missing host access prevents a transport tab or write and explains how to restore it", async () => {
@@ -179,7 +208,7 @@ test("a loading transport tab waits for completion before saving", async () => {
   await saving;
   assert.deepEqual(h.calls.requests.map(r => r.method), ["GET", "POST"]);
   assert.deepEqual(h.calls.removes, [9]);
-  assert.equal(h.calls.notices.at(-1), "Saved to Reading.");
+  assert.equal(h.calls.toasts.length, 1);
 });
 
 test("login is native navigation; loading folders and untrusted messages cannot write", async () => {
@@ -305,6 +334,7 @@ test("failed or ambiguous writes are not retried and do not show success", async
     await h.click();
     await h.click();
     assert.equal(h.writes().length, 1);
+    assert.equal(h.calls.toasts.length, 0);
     assert.match(h.calls.notices.at(-1), hint);
     assert.equal(h.calls.badges.at(-1), "!");
   }
