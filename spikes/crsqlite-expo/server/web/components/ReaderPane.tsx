@@ -3,7 +3,7 @@ import { Checkbox } from "@base-ui/react/checkbox";
 import { Collapsible } from "@base-ui/react/collapsible";
 import { IconCheck, IconChevronRight } from "@tabler/icons-react";
 import type { WebFolder, WebItem } from "../../src/contracts.js";
-import { archiveTitleDisclosure, ItemEditor, ItemReader, safeLink } from "../items.js";
+import { archiveArticleDisclosure, ItemEditor, ItemReader } from "../items.js";
 import { Icon } from "./Icon.js";
 import { Button } from "./controls.js";
 
@@ -18,12 +18,11 @@ export function ReaderPane({
   loading,
   folders,
   membershipCount,
-  titleLookupLabel,
   onClose,
   onDirty,
   onCancel,
   onSave,
-  onRefreshTitle,
+  onRefreshArticle,
   onEdit,
   onArchive,
   onMembership,
@@ -37,17 +36,16 @@ export function ReaderPane({
   loading: boolean;
   folders: WebFolder[];
   membershipCount: number;
-  titleLookupLabel?: string;
   onClose: () => void;
   onDirty: (dirty: boolean) => void;
   onCancel: () => void;
   onSave: React.ComponentProps<typeof ItemEditor>["onSave"];
-  onRefreshTitle: () => void;
+  onRefreshArticle: () => void;
   onEdit: () => void;
   onArchive: () => void;
   onMembership: (id: string, present: boolean) => void;
 }) {
-  const titleRefreshHelpId = React.useId();
+  const articleRefreshHelpId = React.useId();
   return (
     <section
       className="reader"
@@ -66,7 +64,6 @@ export function ReaderPane({
           key={editor === "new" ? "new" : selected}
           item={editor === "edit" ? detail : null}
           busy={busy}
-          titleLookupLabel={titleLookupLabel}
           onDirty={onDirty}
           onCancel={onCancel}
           onSave={onSave}
@@ -97,13 +94,13 @@ export function ReaderPane({
                       ? "Archive item"
                       : "Unarchive item"}
                   </Button>
-                  {detail.type === "url" && detail.content && safeLink(detail.content) && (
+                  {detail.articleRevision && (
                     <>
-                      <Button className="link-title-action" disabled={busy} focusableWhenDisabled
-                        aria-describedby={titleRefreshHelpId} onClick={onRefreshTitle}>
-                        {titleLookupLabel ?? "Refresh title"}
+                      <Button className="article-refresh-action" disabled={busy || loading || !!detail.articlePending} focusableWhenDisabled
+                        aria-describedby={articleRefreshHelpId} onClick={onRefreshArticle}>
+                        Refresh article
                       </Button>
-                      <p className="field-help w-full" id={titleRefreshHelpId}>{archiveTitleDisclosure}</p>
+                      <p className="field-help w-full" id={articleRefreshHelpId}>{archiveArticleDisclosure}</p>
                     </>
                   )}
                 </div>

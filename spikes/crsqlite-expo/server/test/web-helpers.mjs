@@ -35,6 +35,7 @@ export async function launch(t, env = {}) {
         PORT: String(port),
         AUTH_USER: "web-test-owner",
         ENABLE_TEST_ENDPOINTS: "0",
+        STASH_BACKGROUND_ARTICLES: "0", // Never fetch synthetic URLs from the network.
         ...env,
       },
       stdio: ["ignore", "pipe", "pipe"],

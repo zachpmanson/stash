@@ -4,6 +4,8 @@ import { request as httpRequest, type IncomingHttpHeaders } from "node:http";
 import { request as httpsRequest } from "node:https";
 import ipaddr from "ipaddr.js";
 import { SAXParser } from "parse5-sax-parser";
+import { MAX_ARTICLE_INPUT, htmlArticleText, isArticleNotice, plainArticleText } from "./article-text.js";
+import type { LinkArticle } from "./contracts.js";
 
 type Address = { address: string; family: 4 | 6 };
 const MAX_BYTES = 256 * 1024;
@@ -52,7 +54,7 @@ async function resolvePublic(host: string, signal: AbortSignal): Promise<Address
   }
 }
 
-export function htmlTitle(html: string): string | null {
+function readHtmlTitle(html: string, requireClosedTitle = false) {
   // Tokenize only a small head prefix, never construct an untrusted DOM. HTML
   // active-formatting reconstruction can amplify even a tiny input enormously.
   // Titles beyond this 32 Ki-character prefix deliberately use the URL fallback.
@@ -60,6 +62,7 @@ export function htmlTitle(html: string): string | null {
   const clean = (value: string | undefined) => value?.replace(/[\u0000-\u001f\u007f-\u009f]/g, " ").replace(/\s+/g, " ").trim().slice(0, 500) || null;
   const meta: Record<string, string> = {};
   let title: string | undefined;
+  let closedTitle = false;
   let rawText: string | null = null;
   let templateDepth = 0;
   let done = false;
@@ -87,6 +90,7 @@ export function htmlTitle(html: string): string | null {
     if (done) return;
     if (tagName === "template") { if (templateDepth) templateDepth--; return; }
     if (templateDepth) return;
+    if (rawText === "title" && tagName === "title") closedTitle = true;
     if (rawText === tagName || (rawText === "ignored-title" && tagName === "title")) rawText = null;
     else if (["head", "body", "html", "br"].includes(tagName)) stop();
   });
@@ -98,8 +102,13 @@ export function htmlTitle(html: string): string | null {
   parser.end(html.slice(0, 32 * 1024));
   const documentTitle = clean(title);
   // Preferred metadata must not hide a challenge page's real head title.
-  if (documentTitle && isChallengeTitle(documentTitle)) return null;
-  return clean(meta["og:title"]) ?? clean(meta["twitter:title"]) ?? documentTitle;
+  const titleValue = documentTitle && isChallengeTitle(documentTitle) ? null :
+    clean(meta["og:title"]) ?? clean(meta["twitter:title"]) ?? (closedTitle || !requireClosedTitle ? documentTitle : null);
+  return { title: titleValue, documentTitle };
+}
+
+export function htmlTitle(html: string): string | null {
+  return readHtmlTitle(html).title;
 }
 
 type Dependencies = {
@@ -120,6 +129,18 @@ type Replay = {
 function isArchiveHost(url: URL): boolean {
   const host = url.hostname.replace(/\.$/, "");
   return host === WAYBACK_HOST || host === ARCHIVE_IS_HOST;
+}
+
+// The combined resolver never contacts a provider's save/submit routes, even
+// when pasted directly. Only existing capture paths are allowed in direct mode.
+function archiveReplayPath(url: URL): boolean | undefined {
+  const host = url.hostname.replace(/\.$/, "");
+  if (host === WAYBACK_HOST) return /^\/web\/\d{14}(?:id_)?\/https?:\/\//.test(url.pathname);
+  if (/^archive\.(?:is|today|ph|fo|li|md|vn)$/.test(host)) {
+    return /^\/[a-z\d]{5}$/i.test(url.pathname) ||
+      /^\/(?:\d{14}|\d{4}\.\d{2}\.\d{2}-\d{6})\/https?:\/\//.test(url.pathname);
+  }
+  return undefined;
 }
 
 function existingReplays(original: URL): Replay[] {
@@ -206,20 +227,37 @@ function isArchiveInterstitial(title: string): boolean {
   return /^(?:(?:the )?wayback machine|internet archive|archive\.(?:is|today|ph))(?:\s*[.:|–-]|$)/i.test(title);
 }
 
-/** Four concurrent lookups, each with one bounded fetch chain per enabled source. */
-export function createLinkTitleResolver(deps: Dependencies = {}) {
+type Page = { body: string; html: boolean; complete: boolean };
+const miss = (): LinkArticle => ({ title: null, article_text: null });
+
+function pageFields(page: Page, combined: boolean, archive: boolean): LinkArticle {
+  if (!page.html) return { title: null, article_text: page.complete ? plainArticleText(page.body) : null };
+  const { title, documentTitle } = readHtmlTitle(page.body, combined);
+  const invalid = (value: string | null) => value && (isChallengeTitle(value) ||
+    (archive && isArchiveInterstitial(value)) || (combined && isArticleNotice(value)));
+  if (combined && invalid(documentTitle)) return miss();
+  return { title: invalid(title) ? null : title,
+    article_text: combined && page.complete ? htmlArticleText(page.body) : null };
+}
+
+/** Four concurrent lookups across both modes, with a deadline per source. */
+export function createLinkResolvers(deps: Dependencies = {}) {
   let active = 0;
-  async function lookup(start: URL, original: URL, onPublic?: () => void, replay?: Replay): Promise<string | null> {
+  async function lookup(start: URL, original: URL, combined: boolean, onPublic?: () => void, replay?: Replay): Promise<LinkArticle> {
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), deps.timeoutMs ?? replay?.timeoutMs ?? DEADLINE_MS);
     // The race also bounds an injected/unresponsive DNS implementation; production
     // DNS is cancelled on abort, and Node destroys an in-flight HTTP request.
-    const aborted = new Promise<never>((_, reject) => controller.signal.addEventListener("abort", () => reject(new Error("Title lookup timed out")), { once: true }));
+    const aborted = new Promise<never>((_, reject) => controller.signal.addEventListener("abort", () => reject(new Error("Link lookup timed out")), { once: true }));
+    let readPartial: (() => LinkArticle) | undefined;
     try {
       return await Promise.race([(async () => {
         let url = target(start.href);
         for (let redirects = 0; redirects <= 3; redirects++) {
           controller.signal.throwIfAborted();
+          const pastedCapture = combined && !replay ? archiveReplayPath(url) : undefined;
+          if (pastedCapture === false) return miss();
+          const archive = replay !== undefined || pastedCapture === true;
           const host = url.hostname.replace(/^\[|\]$/g, "");
           const family = isIP(host);
           const addresses: Address[] = family ? [{ address: host, family: family as 4 | 6 }] : await (deps.resolve ?? resolvePublic)(host, controller.signal);
@@ -227,7 +265,7 @@ export function createLinkTitleResolver(deps: Dependencies = {}) {
           if (!addresses.length || addresses.some(a => !publicAddress(a.address) || isIP(a.address) !== a.family)) throw new Error("Non-public DNS answer");
           if (redirects === 0) onPublic?.();
           const pinned = addresses[0];
-          const result = await new Promise<{ redirect?: string; html?: string }>((resolve, reject) => {
+          const result = await new Promise<{ redirect: string } | Page>((resolve, reject) => {
             const request = deps.request ?? (url.protocol === "https:" ? httpsRequest : httpRequest);
             const req = request(url, {
               method: "GET", agent: false, signal: controller.signal,
@@ -237,7 +275,7 @@ export function createLinkTitleResolver(deps: Dependencies = {}) {
                 if (options.all) callback(null, [pinned]);
                 else callback(null, pinned.address, pinned.family);
               },
-              headers: { "User-Agent": "Stash/1.0 (link title)", Accept: "text/html", "Accept-Encoding": "identity" },
+              headers: { "User-Agent": "Stash/1.0 (link title)", Accept: combined ? "text/html, text/plain;q=0.9" : "text/html", "Accept-Encoding": "identity" },
               maxHeaderSize: MAX_HEADER_BYTES,
             }, res => {
               const stop = () => { res.destroy(); req.destroy(); };
@@ -245,90 +283,115 @@ export function createLinkTitleResolver(deps: Dependencies = {}) {
               if ([301, 302, 303, 307, 308].includes(res.statusCode ?? 0) && res.headers.location) {
                 resolve({ redirect: res.headers.location }); stop(); return;
               }
-              if (res.statusCode !== 200 || !/^text\/html(?:\s*;|$)/i.test(res.headers["content-type"] ?? "") ||
+              const contentType = res.headers["content-type"] ?? "";
+              const html = /^text\/html(?:\s*;|$)/i.test(contentType);
+              if (res.statusCode !== 200 || (!html && !(combined && /^text\/plain(?:\s*;|$)/i.test(contentType))) ||
                   (res.headers["content-encoding"] && res.headers["content-encoding"] !== "identity") ||
                   isChallengeHeader(res.headers["cf-mitigated"]) ||
-                  (replay && (isChallengeHeader(res.headers["x-archive-orig-cf-mitigated"]) ||
-                    !isSnapshot(res.headers, replay.capture(url), original)))) {
+                  (archive && isChallengeHeader(res.headers["x-archive-orig-cf-mitigated"])) ||
+                  (replay && !isSnapshot(res.headers, replay.capture(url), original))) {
                 reject(new Error("Unsupported page")); stop(); return;
               }
-              const chunks: Buffer[] = [];
-              const limit = deps.maxBytes ?? (replay ? 32 * 1024 : MAX_BYTES);
+              const limit = deps.maxBytes ?? (combined ? MAX_ARTICLE_INPUT : replay ? 32 * 1024 : MAX_BYTES);
+              const buffer = Buffer.allocUnsafe(limit);
+              const length = res.headers["content-length"];
               let bytes = 0;
               let finished = false;
-              const finish = () => {
+              const read = (complete: boolean): Page => {
+                // Don't decode the full body when only parsing an HTML title.
+                const end = !complete && combined ? Math.min(bytes, MAX_BYTES) : bytes;
+                const charset = /charset\s*=\s*["']?([^\s;"']+)/i.exec(contentType)?.[1] ?? "utf-8";
+                return { body: new TextDecoder(charset).decode(buffer.subarray(0, end)), html, complete };
+              };
+              if (combined && html) readPartial = () => pageFields(read(false), combined, archive);
+              const finish = (complete: boolean) => {
                 if (finished) return;
                 finished = true;
-                try {
-                  const charset = /charset\s*=\s*["']?([^\s;"']+)/i.exec(res.headers["content-type"] ?? "")?.[1] ?? "utf-8";
-                  resolve({ html: new TextDecoder(charset).decode(Buffer.concat(chunks, bytes)) });
-                } catch (error) { reject(error); }
+                try { resolve(read(complete)); } catch (error) { reject(error); }
               };
-              // Titles live in a bounded prefix, not the full document. A large
-              // Content-Length is fine: retain at most the budget, then close
-              // the socket without waiting for the rest of a possibly huge body.
               res.on("data", (chunk: Buffer) => {
                 if (finished) return;
-                const prefix = chunk.subarray(0, limit - bytes);
-                chunks.push(prefix);
-                bytes += prefix.length;
-                if (bytes === limit) { finish(); stop(); }
+                const copied = chunk.copy(buffer, bytes, 0, limit - bytes);
+                bytes += copied;
+                // A title needs only the prefix. An article needs a clean EOF,
+                // even when the body happens to fit the budget exactly.
+                if (copied < chunk.length || (bytes === limit && (!combined || (length !== undefined && Number(length) > limit)))) {
+                  finish(false); stop();
+                }
               });
-              res.on("end", finish);
+              res.on("end", () => finish(combined && res.complete !== false && res.headers["content-range"] === undefined &&
+                (length === undefined || (typeof length === "string" && /^\d+$/.test(length) && Number(length) === bytes))));
             });
             req.on("error", reject);
             req.end();
           });
-          if (result.redirect) {
+          if ("redirect" in result) {
             const next = new URL(result.redirect, url);
             if (replay) {
               const captured = replay.capture(next);
-              if (captured === undefined || (captured !== null && captured !== original.href)) return null;
-            } else if (isArchiveHost(next) && !isArchiveHost(original)) {
+              if (captured === undefined || (captured !== null && captured !== original.href)) return miss();
+            } else if (combined ? archiveReplayPath(next) !== undefined && archiveReplayPath(original) === undefined :
+              isArchiveHost(next) && !isArchiveHost(original)) {
               // Only the explicit archive lookup may share a non-archive URL with a provider.
-              return null;
+              return miss();
             }
             url = target(next.href);
             continue;
           }
-          const title = htmlTitle(result.html ?? "");
-          return title && !isChallengeTitle(title) && (!replay || !isArchiveInterstitial(title)) ? title : null;
+          return pageFields(result, combined, archive);
         }
-        return null;
+        return miss();
       })(), aborted]);
     } catch {
-      return null;
+      // A dropped or stalled body can't supply article text, but its already
+      // received title is still useful independently in the combined lookup.
+      try { if (readPartial) return readPartial(); } catch { /* invalid charset */ }
+      return miss();
     } finally {
       controller.abort();
       clearTimeout(timer);
     }
   }
 
-  return async (value: string, archiveFallback = false): Promise<string> => {
-    const fallback = value.slice(0, 500);
-    if (active >= 4) return fallback;
+  async function resolve(value: string, combined: boolean, archiveFallback: boolean): Promise<LinkArticle> {
+    const fields = miss();
+    if (active >= 4) return fields;
     active++;
     try {
       const original = target(value);
       let isPublic = false;
-      const direct = await lookup(original, original, () => { isPublic = true; });
-      // The web client treats the URL placeholder as a miss, even inside a title tag.
-      if (direct && direct !== fallback) return direct;
+      const merge = ({ title, article_text }: LinkArticle) => {
+        // A URL placeholder isn't a resolved title, even inside a title tag.
+        if (title !== value.slice(0, 500) && (!combined || title !== original.href.slice(0, 500))) fields.title ??= title;
+        fields.article_text ??= article_text;
+      };
+      const done = () => combined ? fields.article_text !== null : fields.title !== null;
+      merge(await lookup(original, original, combined, () => { isPublic = true; }));
       // target() removed the fragment. Skip *all* queries, even an empty `?`,
       // rather than disclosing secrets or looking up a different URL.
-      if (archiveFallback && isPublic && !original.href.includes("?")) {
+      if (!done() && archiveFallback && isPublic && !original.href.includes("?")) {
         for (const replay of existingReplays(original)) {
-          const title = await lookup(replay.lookup, original, undefined, replay);
-          if (title && title !== fallback) return title;
+          merge(await lookup(replay.lookup, original, combined, undefined, replay));
+          if (done()) break;
         }
       }
-      return fallback;
+      return fields;
     } catch {
-      return fallback;
+      return fields;
     } finally {
       active--;
     }
+  }
+
+  return {
+    resolveLinkTitle: async (value: string, archiveFallback = false): Promise<string> =>
+      (await resolve(value, false, archiveFallback)).title ?? value.slice(0, 500),
+    resolveLinkArticle: (value: string): Promise<LinkArticle> => resolve(value, true, true),
   };
 }
 
-export const resolveLinkTitle = createLinkTitleResolver();
+export function createLinkTitleResolver(deps: Dependencies = {}) {
+  return createLinkResolvers(deps).resolveLinkTitle;
+}
+
+export const { resolveLinkTitle, resolveLinkArticle } = createLinkResolvers();

@@ -13,6 +13,7 @@ import {
 import { useLayoutPreference } from "./hooks/useLayoutPreference.js";
 export { readRoute, routeUrl } from "./hooks/useWebRoute.js";
 import type {
+  LinkArticle,
   WebFolder as Folder,
   WebItem as Item,
   WebItemPage,
@@ -30,6 +31,15 @@ export {
   safeLink,
 } from "./items.js";
 
+const articlePollInterval = 2000;
+const articlePollDuration = 60000;
+
+function syncCardTitle(items: Item[], detail: Item | null) {
+  return detail ? items.map((item) =>
+    item.id === detail.id && item.title !== detail.title ? { ...item, title: detail.title } : item,
+  ) : items;
+}
+
 export function App({ onLogout }: { onLogout: () => void }) {
   const { route, setRoute, writeRoute } = useWebRoute();
   const { folderId, archived, selected, offset } = route;
@@ -42,16 +52,21 @@ export function App({ onLogout }: { onLogout: () => void }) {
   > | null>(null);
   const [hasMore, setHasMore] = useState(false);
   const [detail, setDetail] = useState<Item | null>(null);
-  const [editor, setEditor] = useState<"new" | "edit" | null>(null);
+  // Only an explicit Retry can advance the article revision under an open draft.
+  const [editing, setEditor] = useState<"new" | Item | null>(null);
+  const editedItem = editing === "new" ? null : editing;
+  const editor = editing === "new" ? "new" : editing ? "edit" : null;
   const [error, setError] = useState("");
   const [loading, setLoading] = useState(true);
   const [busy, setBusy] = useState(false);
-  const [titleLookupLabel, setTitleLookupLabel] = useState<string>();
+  const [refreshingArticle, setRefreshingArticle] = useState(false);
   const mutationInFlight = useRef(false);
+  const refreshInFlight = useRef(false);
+  const articlePollWindow = useRef<{ id: string; until: number } | null>(null);
   const mounted = useRef(false);
   useLayoutEffect(() => {
     mounted.current = true;
-    // The session can remove the workspace while a title lookup is pending.
+    // The session can remove the workspace while an article lookup is pending.
     return () => { mounted.current = false; };
   }, []);
   const [notice, setNotice] = useState("");
@@ -104,7 +119,7 @@ export function App({ onLogout }: { onLogout: () => void }) {
   const discard = () =>
     !dirty.current || window.confirm("Discard unsaved changes?");
   function navigate(change: Partial<Route>) {
-    if (busy || !discard()) return;
+    if (busy || mutationInFlight.current || !discard()) return;
     dirty.current = false;
     setEditor(null);
     const next = { ...route, ...change };
@@ -124,6 +139,10 @@ export function App({ onLogout }: { onLogout: () => void }) {
   }
   const refresh = useCallback(async () => {
     const token = ++sequence.current;
+    refreshInFlight.current = true;
+    // Clear the previous error, not a newer save error that could arrive while
+    // this read is in flight (e.g. when New item deselects a saved link).
+    setError("");
     setLoading(true);
     try {
       const query = new URLSearchParams({
@@ -178,10 +197,10 @@ export function App({ onLogout }: { onLogout: () => void }) {
         }
         return current;
       });
-      setItems(nextItems.items);
+      const visibleDetail = missingFolder || incompatible ? null : nextDetail;
+      setItems(syncCardTitle(nextItems.items, visibleDetail));
       setLoadedPage({ folderId, archived, offset });
       setHasMore(nextItems.hasMore);
-      const visibleDetail = missingFolder || incompatible ? null : nextDetail;
       setDetail(visibleDetail);
       if (missingFolder || incompatible) {
         const next = {
@@ -192,7 +211,7 @@ export function App({ onLogout }: { onLogout: () => void }) {
         window.history?.replaceState(null, "", routeUrl(next));
         setRoute(next);
         setEditor((current) => {
-          if (current === "edit") {
+          if (current && current !== "new") {
             dirty.current = false;
             return null;
           }
@@ -204,13 +223,15 @@ export function App({ onLogout }: { onLogout: () => void }) {
             : "That item is no longer available in this view.",
         );
       }
-      setError("");
       return visibleDetail;
     } catch (cause) {
       if (mounted.current && sequence.current === token)
         setError(cause instanceof Error ? cause.message : "Refresh failed");
     } finally {
-      if (mounted.current && sequence.current === token) setLoading(false);
+      if (mounted.current && sequence.current === token) {
+        refreshInFlight.current = false;
+        setLoading(false);
+      }
     }
   }, [folderId, archived, offset, selected]);
   useEffect(() => {
@@ -219,9 +240,64 @@ export function App({ onLogout }: { onLogout: () => void }) {
       sequence.current++;
     };
   }, [refresh]);
+  const articlePending = detail?.articlePending === true && detail.id === selected;
+  useLayoutEffect(() => {
+    if (!articlePending) {
+      articlePollWindow.current = null;
+      return;
+    }
+    if (articlePollWindow.current?.id !== selected)
+      articlePollWindow.current = { id: selected, until: Date.now() + articlePollDuration };
+    const { until } = articlePollWindow.current;
+    if (editor || busy || loading || until <= Date.now()) return;
+
+    // Poll only the selected detail, without interrupting the reader or drafts.
+    // Pausing for a workspace refresh, edit or mutation does not reset the budget.
+    const controller = new AbortController();
+    const { signal } = controller;
+    let timer: number | undefined;
+    const expiry = window.setTimeout(stop, until - Date.now());
+    function stop() {
+      controller.abort();
+      window.clearTimeout(timer);
+      window.clearTimeout(expiry);
+    }
+    function schedule() {
+      if (!signal.aborted && Date.now() + articlePollInterval < until)
+        timer = window.setTimeout(poll, articlePollInterval);
+    }
+    async function poll() {
+      const token = sequence.current;
+      const current = () => !signal.aborted && mounted.current && sequence.current === token &&
+        !mutationInFlight.current && !refreshInFlight.current;
+      try {
+        if (!current()) return;
+        const latest = await request<Item>(`/items/${encodeURIComponent(selected)}`, "GET", undefined, signal);
+        if (!current()) return;
+        if (latest.id !== selected || (latest.archived_at !== null) !== archived ||
+            (folderId && !latest.folderIds.includes(folderId))) {
+          stop();
+          void refresh(); // Apply the regular missing/incompatible selection handling.
+          return;
+        }
+        setDetail((item) => item?.id === selected ? latest : item);
+        setItems((items) => syncCardTitle(items, latest));
+        if (!latest.articlePending) stop();
+      } catch (cause) {
+        if (current() && cause instanceof ApiResponseError && cause.status === 404) {
+          stop();
+          void refresh();
+        }
+      } finally {
+        schedule();
+      }
+    }
+    schedule();
+    return stop;
+  }, [articlePending, selected, folderId, archived, editor, busy, loading, refresh]);
   useEffect(() => {
     const onFocus = () => {
-      if (!editor && !busy) void refresh();
+      if (!editor && !busy && !mutationInFlight.current) void refresh();
     };
     window.addEventListener("focus", onFocus);
     const timer = window.setInterval(() => {
@@ -234,7 +310,7 @@ export function App({ onLogout }: { onLogout: () => void }) {
   }, [refresh, editor, busy]);
   useEffect(() => {
     const pop = () => {
-      if (busy || !discard()) {
+      if (busy || mutationInFlight.current || !discard()) {
         window.history?.pushState(null, "", routeUrl(route));
         return;
       }
@@ -303,49 +379,62 @@ export function App({ onLogout }: { onLogout: () => void }) {
       }
     });
   }
-  async function lookupTitle(url: string) {
-    setTitleLookupLabel("Looking up title…");
-    try {
-      const result = await request<{ title: string }>("/link-title", "POST", {
-        url, archiveFallback: true,
-      });
-      // The lookup API returns the normalized URL prefix when no title was found.
-      const title = typeof result.title === "string" ? result.title.slice(0, 500) : "";
-      return title.trim() && title !== (safeLink(url) ?? url).slice(0, 500) ? title : null;
-    } finally {
-      if (mounted.current) setTitleLookupLabel(undefined);
-    }
-  }
-  function refreshTitle() {
-    const url = detail?.content;
-    if (detail?.type !== "url" || !url) return;
-    const { id, title: observedTitle } = detail;
-    const changed = "This link changed. Review it and choose Refresh title to try again.";
+  function refreshArticle() {
+    if (editor || loading || refreshInFlight.current || !detail || detail.id !== selected ||
+        detail.type !== "url" || !detail.content || !detail.articleRevision || detail.articlePending) return;
+    const { id, content: url, articleRevision: ifRevision, title: observedTitle, article_text: observedBody } = detail;
+    const canonicalUrl = safeLink(url);
+    if (!canonicalUrl) return;
+    const placeholder = canonicalUrl.slice(0, 500);
+    const changed = "This link changed. Review it and choose Refresh article to try again.";
     void withMutation(async () => {
+      setRefreshingArticle(true);
       try {
-        const title = await lookupTitle(url);
+        const result = await request<LinkArticle>("/link-article", "POST", { url });
         if (!mounted.current) return;
-        if (!title || title === observedTitle) {
-          // No conditional PATCH will check the snapshot on this path.
-          const latest = await refresh();
-          if (!mounted.current) return;
-          if (!latest || latest.id !== id || latest.type !== "url" ||
-              latest.content !== url || latest.title !== observedTitle) {
-            if (latest) setNotice(changed);
-            return; // refresh reports any reload error or removed selection.
+        const foundTitle = result.title?.trim().slice(0, 500);
+        const usableTitle = foundTitle && foundTitle !== placeholder ? foundTitle : undefined;
+        const usableBody = result.article_text?.trim() ? result.article_text : undefined;
+        let title = usableTitle === observedTitle ? undefined : usableTitle;
+        let article_text = usableBody === observedBody ? undefined : usableBody;
+        let kept = "";
+        const confirmTitle = title && observedTitle?.trim() &&
+          observedTitle !== placeholder && safeLink(observedTitle) !== canonicalUrl;
+        const confirmBody = article_text && detail.articleHasHtml;
+        if (confirmTitle && confirmBody) {
+          if (!window.confirm(`Replace the saved title with “${title}” and the formatted Android article with plain text?`)) {
+            title = article_text = undefined;
+            kept = "Kept the saved title and formatted article.";
           }
-          setNotice(title ? "Title already up to date." : "No title found. Kept the saved title.");
-          return;
-        }
-        if (observedTitle?.trim() && observedTitle !== url.slice(0, 500) &&
-            safeLink(observedTitle) !== url && !window.confirm(`Replace the saved title with “${title}”?`)) {
-          setNotice("Kept the saved title.");
-          return;
+        } else if (confirmTitle) {
+          const bodyNote = article_text ? " The article text will update either way." : "";
+          if (!window.confirm(`Replace the saved title with “${title}”?${bodyNote}`)) {
+            title = undefined;
+            kept = "Kept the saved title.";
+          }
+        } else if (confirmBody) {
+          const titleNote = title ? " The title will update either way." : "";
+          if (!window.confirm(`Replace the formatted Android article with plain text?${titleNote}`)) {
+            article_text = undefined;
+            kept = "Kept the formatted article.";
+          }
         }
         if (!mounted.current) return;
+        if (!title && !article_text) {
+          // Without a conditional PATCH, reload to catch a concurrent change to the snapshot.
+          const latest = await refresh();
+          if (!mounted.current || !latest) return; // Reload handles errors and removed selections.
+          const unchanged = usableBody ? "Article already up to date." : usableTitle
+            ? "Title already up to date. No article text found."
+            : "No title or article text found. Kept the saved copy.";
+          setNotice(latest.articleRevision !== ifRevision ? changed : kept || unchanged);
+          return;
+        }
         try {
-          await request(`/items/${encodeURIComponent(id)}`, "PATCH", {
-            title, ifLink: { url, title: observedTitle },
+          await request(`/items/${encodeURIComponent(id)}/article`, "PATCH", {
+            ifRevision,
+            ...(title ? { title } : {}),
+            ...(article_text ? { article_text } : {}),
           });
         } catch (cause) {
           if (!(cause instanceof ApiResponseError) || (cause.status !== 404 && cause.status !== 409)) throw cause;
@@ -355,17 +444,23 @@ export function App({ onLogout }: { onLogout: () => void }) {
           return;
         }
         if (!mounted.current) return;
-        await refresh();
-        if (mounted.current) setNotice("Title updated.");
+        const latest = await refresh();
+        if (mounted.current && latest) {
+          const updated = article_text ? title ? "Title and article updated." : "Article updated." : "Title updated.";
+          const note = kept || (!usableBody ? "No article text found." : "");
+          setNotice(note ? `${updated} ${note}` : updated);
+        }
       } catch (cause) {
         if (!mounted.current) return;
         const message = cause instanceof Error ? ` ${cause.message}` : "";
-        setNotice(`Couldn't refresh the title.${message} Try again.`);
+        setNotice(`Couldn't refresh the article.${message} Try again.`);
+      } finally {
+        if (mounted.current) setRefreshingArticle(false);
       }
     });
   }
   function closeReader() {
-    if (busy || !discard()) return;
+    if (busy || mutationInFlight.current || !discard()) return;
     dirty.current = false;
     setEditor(null);
     setFolderAction(null);
@@ -393,7 +488,7 @@ export function App({ onLogout }: { onLogout: () => void }) {
     }, 0);
   }
   function startNew() {
-    if (!discard()) return;
+    if (busy || mutationInFlight.current || !discard()) return;
     editorReturnFocus.current = document.activeElement as HTMLElement;
     dirty.current = false;
     setFolderAction(null);
@@ -484,7 +579,7 @@ export function App({ onLogout }: { onLogout: () => void }) {
       <div className="feedback px-4" role="status" aria-live="polite">
         {(busy || loading) && <Spinner />}
         {busy
-          ? titleLookupLabel ?? "Saving…"
+          ? (refreshingArticle ? "Fetching article…" : "Saving…")
           : loading
             ? items.length
               ? "Refreshing…"
@@ -512,7 +607,14 @@ export function App({ onLogout }: { onLogout: () => void }) {
       {error && !renameTarget && !folderAction && (
         <div role="alert" className="error px-4">
           {error}{" "}
-          <Button disabled={loading || busy} onClick={() => void refresh()}>
+          <Button disabled={loading || busy} onClick={async () => {
+            const latest = await refresh();
+            if (latest?.type === "url" && editedItem?.id === latest.id) {
+              // ItemEditor keeps its original inputs and dirty-field baseline.
+              // The next Save must confirm removal of this newly observed copy.
+              setEditor(current => current === editedItem ? latest : current);
+            }
+          }}>
             Retry
           </Button>
         </div>
@@ -587,22 +689,33 @@ export function App({ onLogout }: { onLogout: () => void }) {
           readerOpen={readerOpen}
           selected={selected}
           editor={editor}
-          detail={detail}
+          detail={editedItem ?? detail}
           busy={busy}
           loading={loading}
           folders={folders}
           membershipCount={membershipCount}
-          titleLookupLabel={titleLookupLabel}
           onClose={closeReader}
           onDirty={(value) => {
             dirty.current = value;
           }}
           onCancel={cancelEditor}
           onSave={(data, image) => {
+            if (!mounted.current || mutationInFlight.current) return;
             if (editor === "edit" && !Object.keys(data).length) {
               dirty.current = false;
               setEditor(null);
               return;
+            }
+            let ifArticleRevision: string | undefined;
+            if (editedItem?.type === "url" && data.content !== undefined &&
+                (editedItem.article_text || editedItem.articleHasHtml || editedItem.articleHasRecipe)) {
+              const nextUrl = safeLink(data.content)?.split("#", 1)[0];
+              if (nextUrl && nextUrl !== safeLink(editedItem.content)?.split("#", 1)[0]) {
+                const recipe = editedItem.articleHasRecipe ? " and recipe" : "";
+                const preview = (editedItem.article_text || editedItem.title || editedItem.content || "").slice(0, 180);
+                if (!window.confirm(`Change the URL and remove the saved article${recipe} from this link?\n\n${preview}`)) return;
+                ifArticleRevision = editedItem.articleRevision;
+              }
             }
             void mutate(
               async () => {
@@ -612,19 +725,8 @@ export function App({ onLogout }: { onLogout: () => void }) {
                     title: data.title || null, ...(folderId ? { folderId } : {}),
                   });
                 }
-                if (editor === "new" && data.type === "url") {
-                  // Resolve only on explicit Save, within the existing mutation lock.
-                  // A blocked/unavailable page must not prevent saving the link.
-                  let title = (safeLink(data.content) ?? data.content).slice(0, 500);
-                  try {
-                    title = await lookupTitle(data.content) ?? title;
-                  } catch (cause) {
-                    if (cause instanceof ApiResponseError && cause.status === 400) throw cause;
-                    // Authentication and connectivity are still checked by the item save.
-                  }
-                  if (!mounted.current) return;
-                  data = { ...data, title };
-                }
+                if (editor === "new" && data.type === "url")
+                  data = { ...data, title: (safeLink(data.content) ?? data.content).slice(0, 500) };
                 return request<{ id: string }>(
                   editor === "new"
                     ? "/items"
@@ -632,6 +734,7 @@ export function App({ onLogout }: { onLogout: () => void }) {
                   editor === "new" ? "POST" : "PATCH",
                   {
                     ...data,
+                    ...(ifArticleRevision ? { ifArticleRevision } : {}),
                     ...(editor === "new" && folderId ? { folderId } : {}),
                   },
                 );
@@ -648,14 +751,14 @@ export function App({ onLogout }: { onLogout: () => void }) {
               },
             );
           }}
-          onRefreshTitle={refreshTitle}
+          onRefreshArticle={refreshArticle}
           onEdit={() => {
-            if (!discard()) return;
+            if (!detail || busy || mutationInFlight.current || !discard()) return;
             dirty.current = false;
             setFolderAction(null);
             setRenameTarget(null);
             setMenuTarget(null);
-            setEditor("edit");
+            setEditor(detail);
           }}
           onArchive={() => {
             if (!detail) return;

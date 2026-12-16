@@ -14,6 +14,13 @@ export type WebItem = {
   content: string | null;
   description: string | null;
   article_text: string | null;
+  /** Safe URL detail only; opaque precondition for updating the saved title/body. */
+  articleRevision?: string;
+  /** Present and true only while a background fetch is running. */
+  articlePending?: boolean;
+  /** The saved article has a formatted copy; the markup itself is never sent. */
+  articleHasHtml?: true;
+  articleHasRecipe?: true;
   created_at: number;
   archived_at: number | null;
   folderIds: string[];
@@ -24,5 +31,6 @@ export type WebItem = {
   excerpt?: string | null;
   domain?: string | null;
 };
+export type LinkArticle = { title: string | null; article_text: string | null };
 export type WebItemPage = { items: WebItem[]; hasMore: boolean };
 export type Created = { id: string };

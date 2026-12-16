@@ -8,7 +8,9 @@ import type { WebItem, WebFolder } from "./contracts.js";
 import { FeedError, feedSettings, renderFeed } from "./feeds.js";
 import { manifest } from "./media-store.js";
 import { folderIcon } from "./folder-icon.js";
-import { resolveLinkTitle } from "./link-title.js";
+import { resolveLinkArticle, resolveLinkTitle } from "./link-title.js";
+import { articleDetail, articleJobs, articleSnapshot } from "./article-store.js";
+import { MAX_ARTICLE_TEXT } from "./article-text.js";
 
 class ApiError extends Error {
   constructor(
@@ -130,6 +132,7 @@ type ApiRequest = {
   body: unknown;
   params: Record<string, string>;
   query: Record<string, string | string[]>;
+  afterCommit?: () => void;
 };
 
 export function installApi(
@@ -139,7 +142,9 @@ export function installApi(
   notify: () => void,
   feedBase: string | null,
   linkTitle = resolveLinkTitle,
+  { article = resolveLinkArticle, background = true } = {},
 ) {
+  const jobs = articleJobs(cache, notify, article);
   const router = new Hono();
   router.use("*", async (c, next) => {
     c.header("Cache-Control", "no-store");
@@ -167,13 +172,14 @@ export function installApi(
     }
     await next();
   });
-  router.use(
-    "*",
-    bodyLimit({
-      maxSize: 65536,
+  router.use("*", (c, next) => {
+    // Only the conditional article write can carry a complete extracted body.
+    const articleWrite = c.req.method === "PATCH" && /^\/api\/items\/[^/]+\/article$/.test(c.req.path);
+    return bodyLimit({
+      maxSize: articleWrite ? 640 * 1024 : 65536,
       onError: (c) => c.json({ error: "Request too large" }, 413),
-    }),
-  );
+    })(c, next);
+  });
   // Page retrieval must not hold the shared SQLite/cache handle or a transaction.
   router.post("/link-title", async (c) => {
     let payload: unknown;
@@ -183,6 +189,12 @@ export function installApi(
     if ("archiveFallback" in data && typeof data.archiveFallback !== "boolean") fail();
     const value = url(data.url);
     return c.json({ title: await linkTitle(value, data.archiveFallback === true) }, 201);
+  });
+  router.post("/link-article", async (c) => {
+    let payload: unknown;
+    try { payload = await c.req.json(); }
+    catch { throw new ApiError(400, "Invalid JSON"); }
+    return c.json(await article(url(body(payload, ["url"]).url)), 201);
   });
   function route(
     method: "get" | "post" | "patch" | "put",
@@ -220,6 +232,7 @@ export function installApi(
         })();
         if (replicatedWrite) notify(); // Explicit wakeup after commit; never rely on WAL watcher timing.
       });
+      req.afterCommit?.();
       return c.json(result as object, method === "post" ? 201 : 200);
     });
   }
@@ -277,9 +290,12 @@ export function installApi(
       hasMore: rows.length > 100,
     };
   });
-  route("get", "/items/:id", false, (db, req) =>
-    item(db, requireItem(db, id(req.params.id))),
-  );
+  route("get", "/items/:id", false, (db, req) => {
+    const row = requireItem(db, id(req.params.id));
+    const detail = item(db, row);
+    if (row.type !== "url" || !detail.content) return detail;
+    return { ...detail, ...articleDetail(db, row), ...(jobs.pending(row.id) ? { articlePending: true } : {}) };
+  });
   route("post", "/folders", true, (db, req) => {
     const data = body(req.body, ["name"]);
     const name = text(data.name, 200)?.trim();
@@ -338,13 +354,40 @@ export function installApi(
       db.prepare(
         "INSERT INTO sync_item_folders (membership_id,item_id,folder_id,added_at) VALUES (?,?,?,?)",
       ).run(randomUUID(), itemId, folderId, Date.now());
+    if (background && data.type === "url" && content) {
+      req.afterCommit = () => jobs.start(itemId, content, title);
+    }
     return { id: itemId };
+  });
+  route("patch", "/items/:id/article", true, (db, req) => {
+    const row = requireItem(db, id(req.params.id));
+    const data = body(req.body, ["ifRevision", "title", "article_text"]);
+    const revision = text(data.ifRevision, 64);
+    if (!revision || !/^[0-9a-f]{64}$/.test(revision)) fail();
+    if (row.type !== "url" || !savedLink(row.content) || articleSnapshot(db, row).revision !== revision)
+      throw new ApiError(409, "This link changed. Refresh Stash before trying again.");
+    if (!("title" in data || "article_text" in data)) fail();
+    if ("title" in data) {
+      const title = text(data.title, 500);
+      if (!title?.trim()) fail();
+      db.prepare("UPDATE sync_items SET title=? WHERE id=?").run(title, row.id);
+    }
+    if ("article_text" in data) {
+      const copy = text(data.article_text, MAX_ARTICLE_TEXT);
+      if (!copy?.trim()) fail();
+      // Android reads HTML first. Only a successful, guarded body replacement
+      // retires the old markup; title-only updates leave it intact.
+      db.prepare("UPDATE sync_items SET article_text=?, article_html=NULL WHERE id=?").run(copy, row.id);
+    }
+    return { id: row.id };
   });
   route("patch", "/items/:id", true, (db, req) => {
     const itemId = id(req.params.id);
     const row = requireItem(db, itemId);
-    const data = body(req.body, ["content", "title", "archived", "ifLink"]);
+    const data = body(req.body, ["content", "title", "archived", "ifLink", "ifArticleRevision"]);
     if (!Object.keys(data).length) fail();
+    if ("ifArticleRevision" in data && (row.type !== "url" || !("content" in data) ||
+        typeof data.ifArticleRevision !== "string" || !/^[0-9a-f]{64}$/.test(data.ifArticleRevision))) fail();
     if ("ifLink" in data) {
       // A title lookup runs outside SQLite. Compare the reader's snapshot in
       // this write transaction so a late result cannot undo a native edit.
@@ -363,10 +406,16 @@ export function installApi(
       const content =
         row.type === "url" ? url(data.content) : text(data.content, 48000);
       if (!content?.trim()) fail("Content required");
-      db.prepare("UPDATE sync_items SET content=? WHERE id=?").run(
-        content,
-        itemId,
-      );
+      if (row.type === "url" && content?.split("#", 1)[0] !== savedLink(row.content)?.split("#", 1)[0]) {
+        const { revision, html, recipe } = articleSnapshot(db, row);
+        // A background save can finish while an editor is open. Don't silently
+        // discard a new copy or present an old article under a different URL.
+        if ((row.article_text || html || recipe || "ifArticleRevision" in data) && data.ifArticleRevision !== revision)
+          throw new ApiError(409, "The saved article changed. Reload before changing the URL.");
+        db.prepare("UPDATE sync_items SET content=?, article_text=NULL, article_html=NULL, recipe_json=NULL WHERE id=?").run(content, itemId);
+      } else {
+        db.prepare("UPDATE sync_items SET content=? WHERE id=?").run(content, itemId);
+      }
     }
     if ("title" in data)
       db.prepare("UPDATE sync_items SET title=? WHERE id=?").run(
@@ -443,4 +492,5 @@ export function installApi(
     return c.json({ error: "Request failed" }, 500);
   });
   app.route("/api", router);
+  return jobs.close;
 }

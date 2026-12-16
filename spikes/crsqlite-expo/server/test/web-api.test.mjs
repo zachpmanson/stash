@@ -392,6 +392,7 @@ test(
         type: "url",
         uri: "https://example.com/native",
         title: "Native link",
+        article_html: "<p>Saved on Android</p>",
         created_at: 1,
         folder_ids: [],
       },
@@ -402,6 +403,18 @@ test(
     assert.equal(nativeCreated.content, "https://example.com/native");
     assert.deepEqual(nativeCreated.folderIds, [folderId]);
     assert.match(await (await feed()).text(), /Native link/);
+    assert.equal(nativeCreated.article_text, "Saved on Android");
+    assert.ok(!("article_html" in nativeCreated));
+    const copy = "From the web.\n\n" + "Second paragraph. ".repeat(4000);
+    await json("/items/native-created/article", "PATCH", {
+      ifRevision: nativeCreated.articleRevision, title: "New headline", article_text: copy,
+    });
+    await project(async db => (await db.getFirstAsync("SELECT article_text FROM sync_items WHERE id='native-created'"))?.article_text === copy);
+    const refreshed = await items.getItemById("native-created");
+    assert.equal(refreshed.title, "New headline");
+    assert.equal(refreshed.article_text, copy);
+    assert.equal(refreshed.article_html, null);
+    assert.match(await (await feed()).text(), /From the web/);
     // CRR-applied archives are unavailable; unarchives automatically restore
     // private feeds, without changing identity or requiring a toggle.
     await app.withAppDb(db => db.runAsync('UPDATE sync_folders SET archived_at=123 WHERE id=?', folderId));

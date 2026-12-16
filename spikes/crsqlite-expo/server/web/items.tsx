@@ -21,9 +21,11 @@ export async function request<T>(
   path: string,
   method = "GET",
   body?: unknown,
+  signal?: AbortSignal,
 ): Promise<T> {
   const response = await fetch(`/api${path}`, {
     method,
+    ...(signal ? { signal } : {}),
     credentials: "same-origin",
     headers:
       method === "GET"
@@ -84,6 +86,7 @@ export function ItemReader({
               : "Media")}
       </h2>
       {actions}
+      {item.articlePending && <p role="status">Fetching article…</p>}
       {item.image?.state === "available" ? (
         <PrivateImage key={item.id} url={item.image.previewUrl} alt={item.title || "Saved image"} className="reader-image" />
       ) : item.image?.state === "pending" ? <p role="status">Image bytes pending. Connect the device with the original and check Settings → Sync for transfer/retry status.</p> : item.mediaUnavailable ? (
@@ -127,19 +130,17 @@ export function ItemReader({
   );
 }
 const itemTypes = { text: "Text", url: "Link", image: "Image" };
-export const archiveTitleDisclosure = "If the title is missing, Stash may share the URL and path with the Wayback Machine and archive.is. Archive lookup skips URLs with queries; fragments aren't shared.";
+export const archiveArticleDisclosure = "If the title or article text is missing, Stash may share the public URL and path with the Wayback Machine, then archive.is. Archive lookup skips URLs with queries and strips fragments.";
 
 export function ItemEditor({
   item,
   busy,
-  titleLookupLabel,
   onSave,
   onCancel,
   onDirty,
 }: {
   item: Item | null;
   busy: boolean;
-  titleLookupLabel?: string;
   onSave: (data: Record<string, string>, image?: ImageUpload) => void;
   onCancel: () => void;
   onDirty?: (dirty: boolean) => void;
@@ -265,13 +266,13 @@ export function ItemEditor({
             onChange={e => { contentDraft.current = e.target.value; }}
           />}
         <Field.Description id={contentHelpId} className="field-help">
-          {newLink ? `Paste a full http:// or https:// address. Stash looks up the title when you save; if none is found, it uses the URL as the title. ${archiveTitleDisclosure}` : "Content is required. For links, paste a full http:// or https:// address."}
+          {newLink ? `Stash saves the URL first, then fetches the title and article text. ${archiveArticleDisclosure}` : "Content is required. For links, paste a full http:// or https:// address."}
         </Field.Description>
         {newLink && <><Field.Error className="field-error" match="valueMissing">Enter a URL.</Field.Error><Field.Error className="field-error" match="typeMismatch">Enter a full URL.</Field.Error></>}
         </Field.Root>}
         <div className="actions">
           <Button type="submit" className="primary">
-            {busy ? titleLookupLabel ?? "Saving…" : "Save item"}
+            {busy ? "Saving…" : "Save item"}
           </Button>
           <Button type="button" onClick={() => { if (!busy) onCancel(); }}>
             Cancel

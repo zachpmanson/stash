@@ -9,7 +9,7 @@ import { join } from "node:path";
 import Database from "better-sqlite3";
 import { extensionPath } from "@vlcn.io/crsqlite";
 import { Hono } from "hono";
-import { createLinkTitleResolver, htmlTitle, publicAddress } from "../src/link-title.ts";
+import { createLinkResolvers, createLinkTitleResolver, htmlTitle, publicAddress } from "../src/link-title.ts";
 import { installApi } from "../src/api.ts";
 import { launch } from "./web-helpers.mjs";
 
@@ -32,12 +32,13 @@ function fixture(pages, options = {}) {
       callback(res);
       if (!page.stall && !res.destroyed) {
         for (const chunk of page.chunks ?? [page.html ?? "<title>Page title</title>"]) res.write(Buffer.from(chunk));
-        res.end();
+        if (!page.stallBody) res.end();
       }
     });
     return req;
   };
-  return { calls, resolve: createLinkTitleResolver({ resolve: publicDNS, request, ...options }) };
+  const { resolveLinkTitle: resolve, resolveLinkArticle: combined } = createLinkResolvers({ resolve: publicDNS, request, ...options });
+  return { calls, resolve, combined };
 }
 
 test("HTML parsing decodes entities, respects real HTML semantics, ignores scripts/comments and limits titles", () => {
@@ -469,6 +470,103 @@ test("per-source deadlines recover from stalls without releasing the lookup conc
   assert.deepEqual(urls(saturated), [...Array(4).fill(article), ...Array(4).fill(wayback), ...Array(4).fill(archiveIs)]);
 });
 
+const paragraph = "The seed library distributes locally adapted plants to gardeners, who return part of each harvest for next year's collections.";
+const post = `<article><p>${paragraph}</p></article>`;
+const noArticle = { title: null, article_text: null };
+
+test("combined resolution gets both fields in one direct fetch, without needing a title for success", async () => {
+  for (const [head, title] of [["<title>A field guide</title>", "A field guide"], ["", null], [`<title>${article}</title>`, null]]) {
+    const h = fixture([{ html: head + post }, denied]);
+    assert.deepEqual(await h.combined(`${article}#private-note`), { title, article_text: paragraph });
+    assert.deepEqual(urls(h), [article]);
+    assert.deepEqual(Object.keys(h.calls[0].opts.headers).sort(), ["Accept", "Accept-Encoding", "User-Agent"]);
+    assert.match(h.calls[0].opts.headers.Accept, /text\/plain/);
+  }
+  const plain = fixture([{ headers: { "content-type": "text/plain; charset=utf-8" }, chunks: ["Café program\r\n\r\n", " Our seed guide. \r\n"] }, denied]);
+  assert.deepEqual(await plain.combined(article), { title: null, article_text: "Café program\n\nOur seed guide." });
+  assert.deepEqual(urls(plain), [article]);
+});
+
+test("combined archives fill vacant fields in order, without replacing an earlier good field", async () => {
+  const saved = snapshot("Later title");
+  const long = `<title>Later title</title><!-- ${"padding ".repeat(10000)} -->${post}`;
+  const fromWayback = fixture([{ html: "<title>Live title</title>" }, redirect(waybackReplay), { ...saved, html: long }]);
+  assert.deepEqual(await fromWayback.combined(article), { title: "Live title", article_text: paragraph });
+  assert.deepEqual(urls(fromWayback), [article, wayback, waybackReplay]);
+
+  const fromBoth = fixture([denied, redirect(waybackReplay), snapshot("First title"), redirect(archiveShort), { ...saved, html: long }]);
+  assert.deepEqual(await fromBoth.combined(article), { title: "First title", article_text: paragraph });
+  assert.deepEqual(urls(fromBoth), [article, wayback, waybackReplay, archiveIs, archiveShort]);
+
+  const noBody = fixture([denied, redirect(waybackReplay), snapshot("Only title"), denied]);
+  assert.deepEqual(await noBody.combined(article), { title: "Only title", article_text: null });
+});
+
+test("combined replay requires a bound capture, public unqueried original, and read-only paths", async () => {
+  const snapshotWithBody = snapshot("Looks good", "https://other.example/");
+  const h = fixture([denied, redirect(waybackReplay), { ...snapshotWithBody, html: snapshotWithBody.html + post }, redirect(archiveShort), { html: post }]);
+  assert.deepEqual(await h.combined(article), noArticle);
+  assert.deepEqual(urls(h), [article, wayback, waybackReplay, archiveIs, archiveShort]);
+  for (const blocked of ["http://127.0.0.1/story", `https://web.archive.org/save/${article}`, "https://archive.today/submit/"]) {
+    const h = fixture([{ html: post }]);
+    assert.deepEqual(await h.combined(blocked), noArticle);
+    assert.equal(h.calls.length, 0);
+  }
+  const pasted = fixture([{ html: `<title>Existing capture</title>${post}` }]);
+  assert.deepEqual(await pasted.combined(waybackReplay), { title: "Existing capture", article_text: paragraph });
+  assert.deepEqual(urls(pasted), [waybackReplay]);
+  const blockedCapture = fixture([{ html: `<title>Original</title>${post}`, headers: { "x-archive-orig-cf-mitigated": "challenge" } }, denied, denied]);
+  assert.deepEqual(await blockedCapture.combined(waybackReplay), noArticle);
+  const saveRedirect = fixture([redirect(`https://web.archive.org/save/${article}`), denied, denied]);
+  assert.deepEqual(await saveRedirect.combined(waybackReplay), noArticle);
+  assert.equal(saveRedirect.calls.some(c => c.url.includes("/save/")), false);
+  for (const suffix of ["?", "?private=token#secret"]) {
+    const h = fixture([redirect(`https://archive.ph/Ab12C${suffix}`)]);
+    assert.deepEqual(await h.combined(article + suffix), noArticle);
+    assert.deepEqual(urls(h), [(article + suffix).split("#")[0]]);
+  }
+});
+
+test("combined rejects challenge, interstitial and incomplete bodies but retains a complete title on a partial response", async () => {
+  const good = "<title>Live title</title>" + post;
+  for (const input of [
+    { page: { chunks: [good, "x"] }, options: { maxBytes: Buffer.byteLength(good) } },
+    { page: { html: good, headers: { "content-length": String(Buffer.byteLength(good) + 1) } } },
+    { page: { html: good, headers: { "content-range": "bytes 0-99/300" } } },
+    { page: { html: good, stallBody: true }, options: { timeoutMs: 30 } },
+  ]) {
+    const h = fixture([input.page, denied, denied], input.options);
+    assert.deepEqual(await h.combined(article), { title: "Live title", article_text: null });
+    assert.deepEqual(urls(h), [article, wayback, archiveIs]);
+  }
+  const atLimit = fixture([{ html: good }], { maxBytes: Buffer.byteLength(good) });
+  assert.deepEqual(await atLimit.combined(article), { title: "Live title", article_text: paragraph });
+  const partialTitle = fixture([{ html: "<title>Partial ti", stallBody: true }, denied, denied], { timeoutMs: 30 });
+  assert.deepEqual(await partialTitle.combined(article), noArticle);
+  for (const page of [
+    { html: '<meta property="og:title" content="Plausible"><title>Just a moment…</title>' + post },
+    { html: good, headers: { "cf-mitigated": "challenge" } },
+    { html: good, status: 206 },
+    { html: `<main><h1>Verify you are human</h1><div>${paragraph.repeat(3)}</div></main>` },
+    { html: '<main><h1>Site</h1><p>Verify you are human before proceeding to the requested site, and then we will automatically redirect you.</p></main>' },
+  ]) {
+    const saved = snapshot("Wayback Machine");
+    const h = fixture([page, redirect(waybackReplay), { ...saved, html: saved.html + post }, denied]);
+    assert.deepEqual(await h.combined(article), noArticle);
+    assert.deepEqual(urls(h), [article, wayback, waybackReplay, archiveIs]);
+  }
+});
+
+test("combined and legacy lookups share the four-lookup cap", async () => {
+  const h = fixture([...Array(4).fill({ stallHeaders: true }), ...Array(4).fill(denied)], { timeoutMs: 30 });
+  const running = [h.resolve(article), h.combined(article), h.resolve(article), h.combined(article)];
+  assert.equal(await h.resolve(article + "-saturated"), article + "-saturated");
+  assert.deepEqual(await h.combined(article + "-saturated"), noArticle);
+  await Promise.all(running);
+  assert.deepEqual(urls(h).slice(0, 4), Array(4).fill(article));
+  assert.deepEqual(urls(h).slice(4).sort(), [wayback, wayback, archiveIs, archiveIs].sort());
+});
+
 test("authenticated metadata route never acquires SQLite, forwards only URL and opt-in, and performs no mutation", async () => {
   const app = new Hono();
   const resolved = [];
@@ -518,15 +616,19 @@ test("saved title refresh only changes the observed link and rejects stale looku
     assert.equal((await h.api(path, "PATCH", { ...patch, ifLink: { url } })).status, 400);
     assert.equal((await h.api(path, "PATCH", { ...patch, ifLink: { url, title: 42 } })).status, 400);
     await h.json(path, "PATCH", patch);
-    assert.deepEqual(await h.json(path), { ...before, title: patch.title });
+    const updated = await h.json(path);
+    assert.notEqual(updated.articleRevision, before.articleRevision);
+    assert.deepEqual(updated, { ...before, title: patch.title, articleRevision: updated.articleRevision });
     assert.equal((await h.api(path, "PATCH", { ...patch, title: "Late result" })).status, 409);
     const changed = url + "-edited";
-    await h.json(path, "PATCH", { content: changed, title: null });
+    await h.json(path, "PATCH", { content: changed, title: null, ifArticleRevision: updated.articleRevision });
     assert.equal((await h.api(path, "PATCH", patch)).status, 409);
-    assert.deepEqual(await h.json(path), { ...before, content: changed });
+    const { articleRevision, ...edited } = await h.json(path);
+    assert.notEqual(articleRevision, updated.articleRevision);
+    assert.deepEqual({ ...edited, articleRevision }, { ...before, content: changed, article_text: null, articleRevision });
     db.prepare("UPDATE sync_items SET content=? WHERE id=?").run("legacy-invalid-url", id);
     assert.equal((await h.api(path, "PATCH", patch)).status, 409);
-    assert.deepEqual(await h.json(path), { ...before, content: null });
+    assert.deepEqual(await h.json(path), { ...edited, content: null });
   } finally {
     db.prepare("SELECT crsql_finalize()").get();
     db.close();

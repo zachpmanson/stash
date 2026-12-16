@@ -164,7 +164,8 @@ for (const listener of process.listeners("SIGINT")) {
 const mediaRoot = path.join(DATA_DIR, "media");
 await initializeMediaDirectory(mediaRoot);
 installMediaRoutes(app, dbCache, AUTH_USER, mediaRoot, () => fsnotify.notifyChanges(DATABASE_ROOM));
-installApi(app, dbCache, AUTH_USER, () => fsnotify.notifyChanges(DATABASE_ROOM), FEED_BASE);
+const closeArticles = installApi(app, dbCache, AUTH_USER, () => fsnotify.notifyChanges(DATABASE_ROOM), FEED_BASE,
+  undefined, { background: process.env.STASH_BACKGROUND_ARTICLES !== "0" });
 installFeedRoutes(app, dbCache, AUTH_USER, FEED_BASE);
 
 // Only these built artifacts are public routes. Never expose the source tree,
@@ -270,6 +271,7 @@ async function shutdown(signal: string) {
   await Promise.all([serverClosed, socketsClosed]);
   // Allow upstream WS close/unref listeners to finish before tearing down cache.
   await new Promise<void>((resolve) => setImmediate(resolve));
+  await closeArticles();
   await dbCache.destroy();
   await fsnotify.shutdown();
   await new Promise<void>((resolve) => setImmediate(resolve));

@@ -6,22 +6,29 @@ export async function linkEditorChecks({ evaluate, cdp, click, waitFor, json, ba
   await cdp("Page.navigate", { url: base + "/" });
   await waitFor(() => evaluate(`document.querySelector('.collection')?.getAttribute('aria-busy')==='false'`));
   await evaluate(`window.linkOriginalFetch=window.fetch;window.linkCalls=[];window.linkPatchCalls=[];
-    window.linkTitle='Synthetic & decoded page';window.linkMetadataMode='archive';window.linkSaveFailure=false;window.fetch=async (...a)=>{
-    if(a[0]==='/api/link-title'){
-      const body=JSON.parse(a[1].body);
-      window.linkCalls.push({url:a[0],body});
+    window.linkResult={title:null,article_text:null};window.linkSaveFailure=false;window.fetch=async (...a)=>{
+    if(['/api/link-title','/api/link-article'].includes(a[0])){
+      window.linkCalls.push({url:a[0],body:JSON.parse(a[1].body)});
+      if(a[0]==='/api/link-title')throw Error('Legacy metadata lookup');
       if(window.linkGate) await window.linkGate;
-      if(window.linkMetadataMode==='failure')return Response.json({error:'Unavailable'},{status:503});
-      // The direct page always misses; a synthetic snapshot title requires the flag.
-      return Response.json({title:window.linkMetadataMode==='archive'&&body.archiveFallback===true?window.linkTitle:body.url});
+      return Response.json(window.linkResult);
     }
     if(a[0]==='/api/items'&&a[1]?.method==='POST'){
       window.linkCalls.push({url:a[0],body:JSON.parse(a[1].body)});
+      if(window.linkSaveGate)await window.linkSaveGate;
       if(window.linkSaveFailure)return Response.json({error:'Synthetic link save failed'},{status:503});
+      const response=await window.linkOriginalFetch(...a);
+      if(response.ok)window.linkCreatedId=(await response.clone().json()).id;
+      return response;
     }
     if(a[0].startsWith('/api/items/')&&a[1]?.method==='PATCH')
       window.linkPatchCalls.push({url:a[0],body:JSON.parse(a[1].body)});
-    return window.linkOriginalFetch(...a);
+    const response=await window.linkOriginalFetch(...a);
+    if(a[0]==='/api/items/'+window.linkCreatedId&&a[1]?.method==='GET'){
+      window.linkDetailReads=(window.linkDetailReads??0)+1;
+      if(window.linkPending&&response.ok)return Response.json({...await response.json(),articlePending:true});
+    }
+    return response;
   }`);
   const holdLookup = () => evaluate(`void(window.linkGate=new Promise(r=>window.releaseLink=r))`);
   const releaseLookup = () => evaluate(`window.releaseLink();window.linkGate=null`);
@@ -60,25 +67,24 @@ export async function linkEditorChecks({ evaluate, cdp, click, waitFor, json, ba
   await input('input[type=url]', 'https://example.com/synthetic-link-title');
   assert.ok(await evaluate(`(() => {
     const form=document.querySelector('.reader form'),url=form.elements.content;
-    const help=url.getAttribute('aria-describedby').split(' ').map(id=>document.getElementById(id)).find(n=>n?.textContent.includes('Wayback Machine and archive.is'));
+    const help=url.getAttribute('aria-describedby').split(' ').map(id=>document.getElementById(id)).find(n=>n?.textContent.includes('Wayback Machine, then archive.is'));
     return !form.elements.archiveFallback && !!help?.getBoundingClientRect().height && help.textContent.includes('Archive lookup skips URLs with queries');
   })()`), 'New links visibly disclose automatic fallback before Save without a checkbox');
-  await holdLookup();
+  await evaluate(`window.linkPending=true;void(window.linkSaveGate=new Promise(r=>window.releaseSave=r))`);
   await click('Save item');
-  await waitFor(() => evaluate(`document.querySelector('.reader fieldset')?.disabled && document.querySelector('.reader button[type=submit]')?.textContent==='Looking up title…'`));
+  await waitFor(() => evaluate(`document.querySelector('.reader fieldset')?.disabled && document.querySelector('.reader button[type=submit]')?.textContent==='Saving…'`));
   assert.ok(await evaluate(`(()=>{const type=document.querySelector('.type-select'),archive=document.querySelector('.archive-select');type.click();archive.click();return type.disabled && archive.disabled && type.getAttribute('aria-expanded')==='false' && archive.getAttribute('aria-expanded')==='false'})()`), "busy Select buttons cannot open or navigate");
   await evaluate(`document.querySelector('.reader form .actions button[type=button]').click()`);
   assert.equal(await evaluate(`!!document.querySelector('input[type=url]')`), true);
-  assert.deepEqual(await evaluate(`window.linkCalls.map(c=>c.url)`), ['/api/link-title']);
-  await releaseLookup();
-  await waitFor(() => evaluate(`document.querySelector('.reader h2')?.textContent==='Synthetic & decoded page'`));
+  const firstUrl = 'https://example.com/synthetic-link-title';
+  assert.deepEqual(await evaluate(`window.linkCalls`), [{ url: '/api/items', body: { type: 'url', content: firstUrl, title: firstUrl } }]);
+  await evaluate(`window.releaseSave();window.linkSaveGate=null`);
+  await waitFor(() => evaluate(`document.querySelector('.reader h2')?.textContent===${JSON.stringify(firstUrl)} && document.querySelector('.reader [role=status]')?.textContent==='Fetching article…'`));
   const id = await evaluate(`new URLSearchParams(location.search).get('item')`);
-  assert.equal((await json(`/items/${id}`)).title, 'Synthetic & decoded page');
-  assert.deepEqual(await evaluate(`window.linkCalls.map(x=>x.url)`), ["/api/link-title", "/api/items"]);
-  assert.deepEqual(await evaluate(`window.linkCalls.map(c=>c.body)`), [
-    { url: 'https://example.com/synthetic-link-title', archiveFallback: true },
-    { type: 'url', content: 'https://example.com/synthetic-link-title', title: 'Synthetic & decoded page' },
-  ]);
+  assert.equal((await json(`/items/${id}`)).title, firstUrl);
+  const pendingReadCount = await evaluate(`window.linkDetailReads`);
+  await evaluate(`window.linkPending=false`);
+  await waitFor(() => evaluate(`window.linkDetailReads>${pendingReadCount} && !document.querySelector('.reader [role=status]')`));
 
   // Existing-link edits keep the optional title and do not re-resolve metadata.
   await click("Edit item");
@@ -87,61 +93,89 @@ export async function linkEditorChecks({ evaluate, cdp, click, waitFor, json, ba
   assert.equal(await evaluate(`!!document.querySelector('input[name=archiveFallback]')`), false);
   await click("Save item");
   await waitFor(() => evaluate(`!document.querySelector('.reader form')`));
-  assert.equal(await evaluate(`window.linkCalls.length`), 2);
+  assert.equal(await evaluate(`window.linkCalls.length`), 1);
 
   await click("New item");
   await mode("url");
   await waitFor(() => evaluate(`!!document.querySelector('input[type=url]')`));
-  await input('input[type=url]', 'https://example.com/synthetic-fallback');
-  await evaluate(`window.linkMetadataMode='failure';window.linkSaveFailure=true`);
+  const secondUrl = 'https://example.com/synthetic-link-refresh';
+  await input('input[type=url]', secondUrl);
+  await evaluate(`window.linkSaveFailure=true`);
   await click("Save item");
-  await waitFor(() => evaluate(`document.querySelector('[role=alert]')?.textContent.includes('Synthetic link save failed')`));
-  assert.equal(await evaluate(`document.querySelector('input[type=url]').value`), 'https://example.com/synthetic-fallback');
+  await waitFor(() => evaluate(`document.querySelector('.error[role=alert]')?.textContent.includes('Synthetic link save failed')`));
+  assert.equal(await evaluate(`document.querySelector('input[type=url]').value`), secondUrl);
   assert.equal(await evaluate(`document.querySelector('.reader fieldset').disabled`), false);
-  await evaluate(`window.linkSaveFailure=false;window.linkMetadataMode='miss'`);
+  await evaluate(`window.linkSaveFailure=false`);
   await click("Save item");
-  await waitFor(() => evaluate(`document.querySelector('.reader h2')?.textContent==='https://example.com/synthetic-fallback'`));
-  const fallbackId = await evaluate(`new URLSearchParams(location.search).get('item')`);
-  assert.equal((await json(`/items/${fallbackId}`)).title, 'https://example.com/synthetic-fallback');
-  assert.deepEqual(await evaluate(`window.linkCalls.slice(2).map(({body})=>body)`), [
-    { url: 'https://example.com/synthetic-fallback', archiveFallback: true },
-    { type: 'url', content: 'https://example.com/synthetic-fallback', title: 'https://example.com/synthetic-fallback' },
-    { url: 'https://example.com/synthetic-fallback', archiveFallback: true },
-    { type: 'url', content: 'https://example.com/synthetic-fallback', title: 'https://example.com/synthetic-fallback' },
-  ]);
-  const before = await json(`/items/${fallbackId}`);
+  await waitFor(() => evaluate(`document.querySelector('.reader h2')?.textContent===${JSON.stringify(secondUrl)}`));
+  const refreshId = await evaluate(`new URLSearchParams(location.search).get('item')`);
+  assert.deepEqual(await evaluate(`window.linkCalls.slice(1)`), Array.from({ length: 2 }, () => ({
+    url: '/api/items', body: { type: 'url', content: secondUrl, title: secondUrl },
+  })));
+  const before = await json(`/items/${refreshId}`);
+  assert.equal(before.title, secondUrl);
+  assert.equal(typeof before.articleRevision, 'string');
   assert.ok(await evaluate(`(() => {
-    const refresh=[...document.querySelectorAll('.reader button')].find(b=>b.textContent==='Refresh title');
+    const refresh=document.querySelector('.article-refresh-action');
     const help=document.getElementById(refresh.getAttribute('aria-describedby'));
-    return !!help?.getBoundingClientRect().height && help.textContent.includes('Wayback Machine and archive.is') && help.textContent.includes("fragments aren't shared");
-  })()`), 'Saved links visibly disclose automatic fallback before Refresh title');
-  const expectedLookup = { url: '/api/link-title', body: { url: before.content, archiveFallback: true } };
+    return !!help?.getBoundingClientRect().height && help.textContent.includes('Wayback Machine, then archive.is') && help.textContent.includes('skips URLs with queries and strips fragments');
+  })()`), 'Saved links visibly disclose automatic fallback before Refresh article');
+  const expectedLookup = { url: '/api/link-article', body: { url: before.content } };
   await holdLookup();
   await evaluate(`window.linkCalls=[];
-    const refresh=[...document.querySelectorAll('.reader button')].find(b=>b.textContent==='Refresh title');
+    const refresh=document.querySelector('.article-refresh-action');
     refresh.focus();refresh.click();refresh.click()`);
   await waitFor(() => evaluate(`document.querySelector('.reader [aria-label="Edit item"]')?.disabled &&
-    document.activeElement.matches('.reader button[aria-disabled="true"]') &&
-    document.activeElement.textContent==='Looking up title…' &&
-    document.querySelector('.feedback').textContent.includes('Looking up title…')`));
+    document.activeElement.matches('.article-refresh-action[aria-disabled="true"]') &&
+    document.activeElement.textContent==='Refresh article' &&
+    document.querySelector('.feedback').textContent.includes('Fetching article…')`));
   assert.deepEqual(await evaluate(`window.linkCalls`), [expectedLookup]);
   await releaseLookup();
-  await waitFor(() => evaluate(`document.querySelector('.feedback').textContent.includes('No title found. Kept the saved title.')`));
+  await waitFor(() => evaluate(`document.querySelector('.feedback').textContent.includes('No title or article text found')`));
   assert.deepEqual(await evaluate(`window.linkCalls`), [expectedLookup]);
-  assert.equal(await evaluate(`[...document.querySelectorAll('.reader button')].some(b=>b.textContent==='Retry with archives')`), false);
-  assert.deepEqual(await json(`/items/${fallbackId}`), before);
+  assert.equal(await evaluate(`[...document.querySelectorAll('.reader button')].some(b=>['Refresh title','Retry with archives'].includes(b.textContent))`), false);
+  assert.deepEqual(await json(`/items/${refreshId}`), before);
   assert.deepEqual(await evaluate(`window.linkPatchCalls`), [], 'automatic fallback miss must not send a PATCH');
 
-  // A single Refresh title click gets the archive-only title and persists it.
-  await evaluate(`window.linkMetadataMode='archive';window.linkTitle='Synthetic archive title';window.linkCalls=[]`);
-  await click('Refresh title');
-  await waitFor(() => evaluate(`document.querySelector('.feedback').textContent.includes('Title updated.') && document.querySelector('.reader h2')?.textContent==='Synthetic archive title' && document.querySelector('.item-card[aria-pressed=true] .card-title')?.textContent==='Synthetic archive title'`));
+  const article = { title: 'Synthetic archive title', article_text: 'Synthetic body with <b>literal markup</b>.' };
+  await evaluate(`window.linkResult=${JSON.stringify(article)};window.linkCalls=[]`);
+  await click('Refresh article');
+  await waitFor(() => evaluate(`document.querySelector('.feedback').textContent.includes('Title and article updated.') &&
+    document.querySelector('.reader h2')?.textContent===${JSON.stringify(article.title)} &&
+    document.querySelector('.item-card[aria-pressed=true] .card-title')?.textContent===${JSON.stringify(article.title)} &&
+    document.querySelector('[aria-label="Saved article"] .plaintext')?.textContent===${JSON.stringify(article.article_text)}`));
   assert.deepEqual(await evaluate(`window.linkCalls`), [expectedLookup]);
   assert.deepEqual(await evaluate(`window.linkPatchCalls`), [
-    { url: `/api/items/${fallbackId}`, body: { title: 'Synthetic archive title', ifLink: { url: before.content, title: before.title } } },
+    { url: `/api/items/${refreshId}/article`, body: { ifRevision: before.articleRevision, ...article } },
   ]);
-  assert.deepEqual(await json(`/items/${fallbackId}`), { ...before, title: 'Synthetic archive title' });
-  assert.equal(await evaluate(`document.activeElement.textContent`), 'Refresh title');
+  const after = await json(`/items/${refreshId}`);
+  assert.equal(after.title, article.title);
+  assert.equal(after.article_text, article.article_text);
+  assert.notEqual(after.articleRevision, before.articleRevision);
+  assert.equal(await evaluate(`!!document.querySelector('[aria-label="Saved article"] b')`), false);
+  assert.equal(await evaluate(`document.activeElement.textContent`), 'Refresh article');
+
+  await click('Refresh article');
+  await waitFor(() => evaluate(`document.querySelector('.feedback').textContent.includes('Article already up to date.')`));
+  assert.equal(await evaluate(`window.linkPatchCalls.length`), 1);
+
+  // Declining removal of the old article keeps the changed URL in the editor.
+  await click('Edit item');
+  await waitFor(() => evaluate(`!!document.querySelector('textarea[name=content]')`));
+  const changedUrl = 'https://example.com/changed-link';
+  await input('textarea[name=content]', changedUrl);
+  await evaluate(`window.linkOriginalConfirm=window.confirm;window.editPrompts=[];
+    window.confirm=message=>{window.editPrompts.push(message);return false}`);
+  await click('Save item');
+  assert.equal(await evaluate(`document.querySelector('textarea[name=content]').value`), changedUrl);
+  assert.match(await evaluate(`window.editPrompts.join('')`), /remove the saved article/);
+  assert.equal(await evaluate(`window.editPrompts.length`), 1);
+  assert.equal(await evaluate(`window.linkPatchCalls.length`), 1);
+  await evaluate(`window.confirm=window.linkOriginalConfirm`);
+  await confirm(() => click('Cancel'), true);
+  await waitFor(() => evaluate(`!document.querySelector('.reader form')`));
+  assert.deepEqual(await json(`/items/${refreshId}`), after);
+
   const beforeCancel = await evaluate(`window.linkCalls.length`);
   await click("New item");
   await mode("url");
@@ -149,17 +183,17 @@ export async function linkEditorChecks({ evaluate, cdp, click, waitFor, json, ba
   await confirm(() => click("Cancel"), true);
   assert.equal(await evaluate(`window.linkCalls.length`), beforeCancel);
 
-  // Release a different title in the same turn as a cross-tab logout notification.
-  await evaluate(`document.querySelector('[data-item-id="${fallbackId}"]').click()`);
+  // Release a different title/body in the same turn as a cross-tab logout notification.
+  await evaluate(`document.querySelector('[data-item-id="${refreshId}"]').click()`);
   await holdLookup();
-  await evaluate(`window.linkTitle='Late title';window.linkOriginalConfirm=window.confirm;
+  await evaluate(`window.linkResult={title:'Late title',article_text:'Late body'};window.linkOriginalConfirm=window.confirm;
     window.lateConfirms=0;window.confirm=()=>{window.lateConfirms++;return true}`);
-  await click('Refresh title');
+  await click('Refresh article');
   await waitFor(() => evaluate(`window.linkCalls.length===${beforeCancel + 1}`));
   assert.equal(await evaluate(`window.releaseLink();window.linkGate=null;
     window.dispatchEvent(new StorageEvent('storage',{key:'stash.logout'}));
     document.querySelector('[role=status]')?.textContent`), 'Logged out of Stash.');
   assert.deepEqual(await evaluate(`new Promise(resolve=>setTimeout(()=>resolve([window.lateConfirms,window.linkPatchCalls.length]),0))`), [0, 1]);
   await evaluate(`window.fetch=window.linkOriginalFetch;window.confirm=window.linkOriginalConfirm`);
-  console.log("PASS link creation and refresh: disclosed automatic archive fallback in one metadata request per action, no write on refresh miss, persisted guarded title-only refresh, validation, draft retention, busy/cancel, URL fallback, focus and no late confirmation or PATCH after cross-tab logout");
+  console.log("PASS link creation and refresh: direct save and pending status, disclosed automatic fallback in one read-only lookup, persisted guarded title/body refresh, no write on miss/no-op, declined URL-change safeguards, focus and no late confirmation or PATCH after cross-tab logout");
 }
