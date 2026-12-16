@@ -362,8 +362,10 @@ export function createLinkResolvers(deps: Dependencies = {}) {
       const original = target(value);
       let isPublic = false;
       const merge = ({ title, article_text, article_html }: ResolvedArticle) => {
-        // A URL placeholder isn't a resolved title, even inside a title tag.
-        if (title !== value.slice(0, 500) && (!combined || title !== original.href.slice(0, 500))) fields.title ??= title;
+        // An empty capture can give just the source hostname as its title.
+        const placeholder = combined && (title === original.href.slice(0, 500) ||
+          (!article_text && title?.toLowerCase() === original.hostname));
+        if (title !== value.slice(0, 500) && !placeholder) fields.title ??= title;
         if (!fields.article_text && article_text) {
           fields.article_text = article_text;
           if (article_html) fields.article_html = article_html;

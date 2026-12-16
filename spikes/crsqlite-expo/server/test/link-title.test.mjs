@@ -517,6 +517,27 @@ test("combined archives fill vacant fields in order, without replacing an earlie
   assert.deepEqual(await noBody.combined(article), { title: "Only title", article_text: null });
 });
 
+test("a walled lead and recommendations cannot stop fallback or replace an article with a preview", async () => {
+  const preview = `<title>Real headline</title><article><p>${paragraph}</p><h2>More from this section</h2>
+    <div>${paragraph.repeat(8)}</div></article>`;
+  const pageState = '<script id="__NEXT_DATA__" type="application/json">{"props":{"pageProps":{"walled":true,"paywallCheck":{"shouldDropPaywall":false}}}}</script>';
+  const wallInfo = '<script>\n window.wallInfo = {"status":"walled","type":"walled-regwall","props":{"numberOfElements":1}};\n</script>';
+  const saved = snapshot("Fallback title");
+  for (const html of [preview + pageState, preview + wallInfo, `<head>${pageState}<title>Real headline</title></head><body>${post}</body>`]) {
+    const fallback = fixture([denied, redirect(waybackReplay), { ...saved, html }, redirect(archiveShort), { ...saved, html: saved.html + post }]);
+    assert.deepEqual(await fallback.combined(article), { title: "Real headline", article_text: paragraph, article_html: post });
+    assert.deepEqual(urls(fallback), [article, wayback, waybackReplay, archiveIs, archiveShort]);
+  }
+  const miss = fixture([{ html: preview + pageState }, redirect(waybackReplay), { ...saved, html: preview + wallInfo }, redirect(archiveShort), snapshot("example.com")]);
+  assert.deepEqual(await miss.combined(article), { title: "Real headline", article_text: null });
+  assert.deepEqual(urls(miss), [article, wayback, waybackReplay, archiveIs, archiveShort]);
+  const empty = fixture([denied, denied, redirect(archiveShort), snapshot("example.com")]);
+  assert.deepEqual(await empty.combined(article), noArticle);
+  const privateLink = fixture([{ html: preview + pageState }]);
+  assert.deepEqual(await privateLink.combined(article + "?private=1"), { title: "Real headline", article_text: null });
+  assert.deepEqual(urls(privateLink), [article + "?private=1"]);
+});
+
 test("combined replay requires a bound capture, public unqueried original, and read-only paths", async () => {
   const snapshotWithBody = snapshot("Looks good", "https://other.example/");
   const h = fixture([denied, redirect(waybackReplay), { ...snapshotWithBody, html: snapshotWithBody.html + post }, redirect(archiveShort), { html: post }]);

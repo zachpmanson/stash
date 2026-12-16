@@ -35,6 +35,23 @@ test("semantic and generic prose preserve paragraph boundaries, not invisible co
   }
 });
 
+test("preview detection uses explicit active page state, not length, subscription metadata or article prose", () => {
+  const short = `<article><p>${one}</p></article>`;
+  for (const extra of [
+    '<script type="application/ld+json">{"isAccessibleForFree":false}</script>',
+    '<script id="__NEXT_DATA__">{"props":{"pageProps":{"walled":false,"featureFlags":{"walled":true}}}}</script>',
+    '<script id="__NEXT_DATA__">{"props":{"pageProps":{"walled":true,"paywallCheck":{"shouldDropPaywall":true}}}}</script>',
+    '<script id="__NEXT_DATA__">invalid JSON</script>',
+    '<script>window.wallInfo = {"status":"open"};</script>',
+    '<pre>window.wallInfo = {"status":"walled"};</pre>',
+    '<template><script>window.wallInfo = {"status":"walled"};</script></template>',
+    '<script type="text/plain">window.wallInfo = {"status":"walled"};</script>',
+  ]) assert.equal(htmlArticleText(short + extra), one);
+  const walled = short + '<script>window.wallInfo = {"status":"walled"};</script>';
+  assert.equal(htmlArticleText(walled), null);
+  assert.equal(savedArticleText(walled), one, "never reinterpret an already saved Android copy as a failed fetch");
+});
+
 test("saved Android HTML accepts fragments, including short text and multiple sibling nodes", () => {
   assert.equal(savedArticleText("A single &amp; short line."), "A single & short line.");
   assert.equal(savedArticleText(`<p>First <em>item</em><br>more.</p><div>Second&nbsp;item</div><p>Third &#x1F331;</p>`),

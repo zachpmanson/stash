@@ -48,6 +48,23 @@ export function isArticleNotice(value: string): boolean {
     /^(?:just a moment|attention required|access denied|forbidden|request blocked|not found|robot or human|captcha challenge|one more step|something went wrong)[\s.!?…]*(?:[|–—-]\s*cloudflare)?$/i.test(lead);
 }
 
+// Some captures include a real lead paragraph and a page of recommendations,
+// but explicitly mark the response as walled. Check the active page state, not
+// article length, generic subscription copy or isAccessibleForFree metadata.
+// Only parse JSON; never evaluate the publisher's script.
+function walledPreview(text: string, nextData: boolean): boolean {
+  try {
+    if (nextData) {
+      const page = JSON.parse(text)?.props?.pageProps;
+      return page?.walled === true && page.paywallCheck?.shouldDropPaywall !== true;
+    }
+    const assignment = /^\s*window\.wallInfo\s*=\s*/.exec(text);
+    if (!assignment) return false;
+    const value = text.slice(assignment[0].length).trimEnd().replace(/;$/, "");
+    return JSON.parse(value)?.status === "walled";
+  } catch { return false; }
+}
+
 function normalizeInline(text: string): string {
   return text.replace(/[\s\u0000-\u001f\u007f-\u009f]+/g, " ");
 }
@@ -79,6 +96,7 @@ function extract(html: string, saved: boolean, baseUrl?: string, feedBudget?: nu
   let tokens = 0;
   let valid = true;
   let blockedPage = false;
+  let script: "next" | "inline" | undefined;
   let chars = 0;
   let prose = 0;
   let linked = 0;
@@ -149,6 +167,12 @@ function extract(html: string, saved: boolean, baseUrl?: string, feedBudget?: nu
   parser.on("startTag", ({ tagName: tag, attrs, selfClosing }) => {
     if (!tick(attrs.length)) return;
     if (parser.namespaceDepth > MAX_DEPTH) { valid = false; parser.stop(); return; }
+    if (!saved && tag === "script" && !attrs.some(a => a.name === "src") &&
+        !frames.some(f => f.tag === "template" || f.tag === "noscript")) {
+      const type = attrs.find(a => a.name === "type")?.value.trim().toLowerCase();
+      if (attrs.some(a => a.name === "id" && a.value === "__NEXT_DATA__")) script = "next";
+      else if (!type || type === "text/javascript" || type === "application/javascript" || type === "module") script = "inline";
+    }
     if (blockedAt >= 0) {
       const root = frames[blockedAt].tag;
       if ((root === "head" && tag === "body") || (root === "p" && BLOCK.has(tag))) close(blockedAt);
@@ -219,12 +243,19 @@ function extract(html: string, saved: boolean, baseUrl?: string, feedBudget?: nu
   });
   parser.on("endTag", ({ tagName: tag }) => {
     if (!tick()) return;
+    if (tag === "script") script = undefined;
     for (let i = frames.length - 1; i >= Math.max(0, blockedAt); i--) {
       if (frames[i].tag === tag) { close(i); break; }
     }
   });
   parser.on("text", ({ text }) => {
-    if (!tick() || blockedAt >= 0) return;
+    if (!tick()) return;
+    if (script && walledPreview(text, script === "next")) {
+      blockedPage = true;
+      parser.stop();
+      return;
+    }
+    if (blockedAt >= 0) return;
     const part = normalizeInline(text);
     if (links) partLinked += part.trim().length;
     parts.push(part);
