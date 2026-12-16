@@ -211,7 +211,7 @@
   .folder-dialog .dialog-actions { display: flex; flex-wrap: wrap; align-items: center; gap: var(--dialog-action-gap); }
   .folder-dialog .dialog-copy-status:empty { position: absolute; }
   .feed-status { display: flex; gap: 8px; align-items: center; }
-  .spinner { width: var(--size-icon); height: var(--size-icon); flex-shrink: 0; color: var(--color-accent); animation: spin 0.8s linear infinite; }
+  .spinner { width: var(--size-icon); height: var(--size-icon); flex-shrink: 0; color: var(--color-accent); animation: spin 0.8s linear infinite reverse; }
   .spinner.is-idle { animation: none; }
   .folder-nav {
     display: flex;

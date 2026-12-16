@@ -33,6 +33,13 @@ export async function folderInteractions({ evaluate, cdp, click, waitFor, screen
   await evaluate(`window.fixtureOriginalFetch=window.fetch;window.fetch=async (...a)=>{await new Promise(r=>setTimeout(r,650));return window.fixtureOriginalFetch(...a)};document.querySelector('[aria-label=Refresh]').click()`);
   await waitFor(() => evaluate(`/Loading|Refreshing/.test(document.querySelector('[role=status]').textContent)`));
   assert.ok(await evaluate(`getComputedStyle(document.querySelector('.spinner')).animationName==='spin' && getComputedStyle(document.querySelector('.spinner')).animationDuration==='0.8s' && getComputedStyle(document.querySelector('.spinner')).color==='rgb(124, 106, 247)'`));
+  assert.ok(await evaluate(`(() => {
+    const icon = document.querySelector('[aria-label=Refresh] .spinner');
+    const [spin] = icon.getAnimations();
+    spin.pause();
+    spin.currentTime = spin.effect.getTiming().duration / 4;
+    return new DOMMatrix(getComputedStyle(icon).transform).b < -0.99;
+  })()`), "Refresh should turn anticlockwise with the arrows");
   await cdp("Emulation.setEmulatedMedia", { features: [{ name: "prefers-reduced-motion", value: "reduce" }] });
   assert.ok(await evaluate(`[...document.querySelectorAll('.spinner')].every(s=>getComputedStyle(s).animationName==='none')`));
   await waitFor(() => evaluate(`document.querySelector('.collection').getAttribute('aria-busy')==='false'`));
