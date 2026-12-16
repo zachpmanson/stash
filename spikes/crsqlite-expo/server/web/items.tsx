@@ -127,6 +127,7 @@ export function ItemReader({
   );
 }
 const itemTypes = { text: "Text", url: "Link", image: "Image" };
+export const archiveTitleDisclosure = "If the title is missing, Stash may share the URL and path with the Wayback Machine and archive.is. Archive lookup skips URLs with queries; fragments aren't shared.";
 
 export function ItemEditor({
   item,
@@ -139,14 +140,13 @@ export function ItemEditor({
   item: Item | null;
   busy: boolean;
   titleLookupLabel?: string;
-  onSave: (data: Record<string, string>, image?: ImageUpload, archiveFallback?: boolean) => void;
+  onSave: (data: Record<string, string>, image?: ImageUpload) => void;
   onCancel: () => void;
   onDirty?: (dirty: boolean) => void;
 }) {
   const contentHelpId = useId();
   const contentId = useId();
   const fileId = useId();
-  const archiveHelpId = useId();
   const [newType, setNewType] = useState("text");
   const isLink = (item?.type ?? newType) === "url";
   const newLink = !item && isLink;
@@ -197,9 +197,7 @@ export function ItemEditor({
             if (changes[key] === initial[key]) delete changes[key];
           }
         if (newLink) delete changes.title;
-        const archiveFallback = newLink && changes.archiveFallback === "on";
-        delete changes.archiveFallback;
-        onSave(changes, undefined, archiveFallback);
+        onSave(changes);
       }}
     >
       <h2>{item ? "Edit item" : "New item"}</h2>
@@ -267,17 +265,10 @@ export function ItemEditor({
             onChange={e => { contentDraft.current = e.target.value; }}
           />}
         <Field.Description id={contentHelpId} className="field-help">
-          {newLink ? "Paste a full http:// or https:// address. The page title is fetched when you save; if unavailable, the URL is used." : "Content is required. For links, paste a full http:// or https:// address."}
+          {newLink ? `Paste a full http:// or https:// address. Stash looks up the title when you save; if none is found, it uses the URL as the title. ${archiveTitleDisclosure}` : "Content is required. For links, paste a full http:// or https:// address."}
         </Field.Description>
         {newLink && <><Field.Error className="field-error" match="valueMissing">Enter a URL.</Field.Error><Field.Error className="field-error" match="typeMismatch">Enter a full URL.</Field.Error></>}
         </Field.Root>}
-        {newLink && <>
-          <label className="check">
-            <input type="checkbox" name="archiveFallback" aria-describedby={archiveHelpId} />
-            Try existing archived copies for the title
-          </label>
-          <p id={archiveHelpId} className="field-help">If the original title lookup fails, Stash may share this URL with the Wayback Machine and archive.is. URLs with queries are skipped; fragments are not shared.</p>
-        </>}
         <div className="actions">
           <Button type="submit" className="primary">
             {busy ? titleLookupLabel ?? "Saving…" : "Save item"}

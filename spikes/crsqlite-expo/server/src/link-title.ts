@@ -285,7 +285,7 @@ export function createLinkTitleResolver(deps: Dependencies = {}) {
               const captured = replay.capture(next);
               if (captured === undefined || (captured !== null && captured !== original.href)) return null;
             } else if (isArchiveHost(next) && !isArchiveHost(original)) {
-              // Only the opt-in fallback may share a non-archive URL with a provider.
+              // Only the explicit archive lookup may share a non-archive URL with a provider.
               return null;
             }
             url = target(next.href);
@@ -312,13 +312,14 @@ export function createLinkTitleResolver(deps: Dependencies = {}) {
       const original = target(value);
       let isPublic = false;
       const direct = await lookup(original, original, () => { isPublic = true; });
-      if (direct) return direct;
+      // The web client treats the URL placeholder as a miss, even inside a title tag.
+      if (direct && direct !== fallback) return direct;
       // target() removed the fragment. Skip *all* queries, even an empty `?`,
       // rather than disclosing secrets or looking up a different URL.
       if (archiveFallback && isPublic && !original.href.includes("?")) {
         for (const replay of existingReplays(original)) {
           const title = await lookup(replay.lookup, original, undefined, replay);
-          if (title) return title;
+          if (title && title !== fallback) return title;
         }
       }
       return fallback;

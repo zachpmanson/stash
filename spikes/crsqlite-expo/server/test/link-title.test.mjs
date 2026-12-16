@@ -288,6 +288,12 @@ test("archives are opt-in and never queried if the original supplies a title", a
   }
 });
 
+test("a URL placeholder from the page or a replay does not stop archive fallback", async () => {
+  const h = fixture([{ html: `<title>${article}</title>` }, redirect(waybackReplay), snapshot(article), redirect(archiveShort), snapshot("Archived story")]);
+  assert.equal(await h.resolve(article, true), "Archived story");
+  assert.deepEqual(urls(h), [article, wayback, waybackReplay, archiveIs, archiveShort]);
+});
+
 test("live HTTP 200 challenges use the URL or, when opted in, the verified replay title", async () => {
   for (const page of [
     { headers: { "cf-mitigated": "Challenge" } },
@@ -476,6 +482,22 @@ test("authenticated metadata route never acquires SQLite, forwards only URL and 
     assert.deepEqual(await res.json(), { title: "Fixture page" });
   }
   assert.deepEqual(resolved, [["https://example.com/", false], ["https://example.com/", false], ["https://example.com/", true]]);
+});
+
+test("one authenticated metadata request can resolve an existing snapshot after the live page and Wayback miss, without SQLite", async () => {
+  const url = `${article}#private-note`;
+  for (const found of [true, false]) {
+    const h = fixture([denied, denied, ...(found ? [redirect(archiveShort), snapshot("Archived story")] : [denied])]);
+    const app = new Hono();
+    installApi(app, { use() { throw Error("Metadata must not acquire DB"); } }, "owner", () => { throw Error("No notification"); }, null, h.resolve);
+    const res = await app.request("http://localhost/api/link-title", {
+      method: "POST", headers: { "X-Auth-User": "owner", "X-Stash-Request": "1", "Content-Type": "application/json" },
+      body: JSON.stringify({ url, archiveFallback: true }),
+    });
+    assert.equal(res.status, 201);
+    assert.deepEqual(await res.json(), { title: found ? "Archived story" : url });
+    assert.deepEqual(urls(h), [article, wayback, archiveIs, ...(found ? [archiveShort] : [])]);
+  }
 });
 
 test("saved title refresh only changes the observed link and rejects stale lookups", async t => {

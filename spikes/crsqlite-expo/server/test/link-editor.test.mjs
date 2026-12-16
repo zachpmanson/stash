@@ -80,7 +80,12 @@ test("new link has a required URL field, hides/disables title, preserves content
   const title = h.editor().findByProps({ name: "title" });
   assert.equal(title.parent.props.hidden, true);
   assert.equal(title.props.disabled, true);
-  assert.match(h.editor().findAllByProps({ className: "field-help" }).map(n => n.children.join("")).join(""), /title is fetched when you save/);
+  const help = input.parent.findByType(Field.Description);
+  assert.equal(help.props.id, input.props["aria-describedby"]);
+  assert.match(help.props.children, /looks up the title when you save/);
+  assert.match(help.props.children, /share the URL and path with the Wayback Machine and archive\.is/);
+  assert.match(help.props.children, /Archive lookup skips URLs with queries; fragments aren't shared/);
+  assert.equal(h.editor().findAllByProps({ name: "archiveFallback" }).length, 0);
   await h.submit({ type: "url", content: "https://example.com/draft", title: "Must not leak from Text" });
   assert.deepEqual(h.state.saved, [{ type: "url", content: "https://example.com/draft" }]);
   await h.setType("text");
@@ -104,35 +109,22 @@ test("editing an existing link retains editable title and dirty-only content/tit
   assert.equal(h.state.calls.length, 0);
 });
 
-for (const failMetadata of [false, true]) test(`App saves fetched title or URL fallback, never hidden stale title (metadata failure=${failMetadata})`, async t => {
+for (const outcome of ["found", "miss", "error"]) test(`new link requests metadata once with automatic fallback, then saves the title or URL (${outcome})`, async t => {
   const h = await fixture(t, true);
-  h.state.failMetadata = failMetadata;
-  await h.setType("url");
-  await h.submit({ type: "url", content: "https://example.com/article", title: "Stale text title" });
-  const writes = h.state.calls.filter(c => c.method === "POST");
-  assert.deepEqual(writes.map(c => c.url), ["/api/link-title", "/api/items"]);
-  assert.deepEqual(JSON.parse(writes[0].body), { url: "https://example.com/article" });
-  assert.deepEqual(JSON.parse(writes[1].body), { type: "url", content: "https://example.com/article", title: failMetadata ? "https://example.com/article" : h.state.title });
-  assert.equal(h.renderer.root.findAllByType(ItemEditor).length, 0);
-  assert.equal(h.renderer.root.findByType(ItemReader).props.item.title, failMetadata ? "https://example.com/article" : h.state.title);
-});
-
-test("new link has an unchecked, disclosed archive opt-in and sends it only to metadata on Save", async t => {
-  const h = await fixture(t, true);
-  await h.setType("url");
-  const checkbox = h.editor().findByProps({ name: "archiveFallback" });
-  assert.equal(checkbox.props.type, "checkbox");
-  assert.ok(!checkbox.props.defaultChecked && !checkbox.props.checked);
-  assert.match(checkbox.parent.children.filter(c => typeof c === "string").join(""), /existing archived copies/);
-  assert.match(h.editor().findByProps({ id: checkbox.props["aria-describedby"] }).props.children, /share this URL with the Wayback Machine and archive\.is/);
-  assert.equal(h.state.calls.filter(c => c.method === "POST").length, 0);
   const url = "https://example.com/article";
-  await h.submit({ type: "url", content: url, archiveFallback: "on" });
+  if (outcome === "miss") h.state.title = url;
+  h.state.failMetadata = outcome === "error";
+  await h.setType("url");
+  assert.equal(h.state.calls.filter(c => c.method === "POST").length, 0);
+  await h.submit({ type: "url", content: url, title: "Stale text title" });
+  const title = outcome === "found" ? h.state.title : url;
   const writes = h.state.calls.filter(c => c.method === "POST");
   assert.deepEqual(writes.map(c => [c.url, JSON.parse(c.body)]), [
     ["/api/link-title", { url, archiveFallback: true }],
-    ["/api/items", { type: "url", content: url, title: h.state.title }],
+    ["/api/items", { type: "url", content: url, title }],
   ]);
+  assert.equal(h.renderer.root.findAllByType(ItemEditor).length, 0);
+  assert.equal(h.renderer.root.findByType(ItemReader).props.item.title, title);
 });
 
 test("metadata waits within App mutation lock, ignores duplicate submits/cancel, and save error retains draft for retry", async t => {
@@ -163,10 +155,14 @@ test("metadata waits within App mutation lock, ignores duplicate submits/cancel,
 
 test("refresh keeps existing titles on lookup failure, no change or declined replacement", async t => {
   const h = await fixture(t, true);
-  const url = "https://example.com/" + "x".repeat(500) + "?private";
+  const url = "https://example.com/" + "x".repeat(500);
   await h.setType("url");
   await h.submit({ type: "url", content: url });
   const saved = h.state.title;
+  h.state.calls.length = 0;
+  const help = h.renderer.root.findByProps({ id: h.button("Refresh title").props["aria-describedby"] });
+  assert.match(help.props.children, /share the URL and path with the Wayback Machine and archive\.is/);
+  assert.match(help.props.children, /Archive lookup skips URLs with queries; fragments aren't shared/);
   const refresh = () => flush(() => h.button("Refresh title").props.onClick(clickEvent()));
   const prompts = [];
   window.confirm = message => { prompts.push(message); return false; };
@@ -175,8 +171,9 @@ test("refresh keeps existing titles on lookup failure, no change or declined rep
   assert.match(status(), /Title already up to date/);
   h.state.title = url.slice(0, 500);
   await refresh();
-  assert.match(status(), /No title found/);
+  assert.match(status(), /No title found\. Kept the saved title\./);
   assert.equal(h.button("Retry with archives"), undefined);
+  assert.ok(h.button("Refresh title"));
   h.state.failMetadata = true;
   await refresh();
   assert.match(status(), /Metadata unavailable.*Try again/);
@@ -185,7 +182,8 @@ test("refresh keeps existing titles on lookup failure, no change or declined rep
   await refresh();
   assert.equal(prompts.length, 1);
   assert.match(prompts[0], /New headline/);
-  assert.equal(h.state.calls.some(c => c.method === "PATCH"), false);
+  assert.deepEqual(h.state.calls.filter(c => c.method !== "GET").map(c => [c.url, JSON.parse(c.body)]),
+    Array.from({ length: 4 }, () => ["/api/link-title", { url, archiveFallback: true }]));
   assert.equal(h.renderer.root.findByType(ItemReader).props.item.title, saved);
 });
 
@@ -204,7 +202,7 @@ test("refresh confirms a replacement and reloads a concurrent edit before a manu
   h.state.pending = new Promise(resolve => { release = resolve; });
   await flush(() => { refresh(); refresh(); });
   assert.equal(h.button("Looking up title…").props["aria-disabled"], true);
-  assert.deepEqual(h.state.calls.map(c => c.url), ["/api/link-title"]);
+  assert.deepEqual(h.state.calls.map(c => [c.url, JSON.parse(c.body)]), [["/api/link-title", { url, archiveFallback: true }]]);
   h.state.items[0] = { ...h.state.items[0], title: "Native edit" };
   await flush(() => release());
   assert.match(h.renderer.root.findByProps({ role: "status" }).children.join(""), /This link changed/);

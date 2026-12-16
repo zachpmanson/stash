@@ -46,7 +46,7 @@ export function App({ onLogout }: { onLogout: () => void }) {
   const [error, setError] = useState("");
   const [loading, setLoading] = useState(true);
   const [busy, setBusy] = useState(false);
-  const [titleLookup, setTitleLookup] = useState<{ archives: boolean; label: string } | null>(null);
+  const [titleLookupLabel, setTitleLookupLabel] = useState<string>();
   const mutationInFlight = useRef(false);
   const mounted = useRef(false);
   useLayoutEffect(() => {
@@ -303,27 +303,27 @@ export function App({ onLogout }: { onLogout: () => void }) {
       }
     });
   }
-  async function lookupTitle(url: string, archives = false) {
-    setTitleLookup({ archives, label: archives ? "Looking up title (archives enabled)…" : "Looking up title…" });
+  async function lookupTitle(url: string) {
+    setTitleLookupLabel("Looking up title…");
     try {
       const result = await request<{ title: string }>("/link-title", "POST", {
-        url, ...(archives ? { archiveFallback: true } : {}),
+        url, archiveFallback: true,
       });
       // The lookup API returns the normalized URL prefix when no title was found.
       const title = typeof result.title === "string" ? result.title.slice(0, 500) : "";
       return title.trim() && title !== (safeLink(url) ?? url).slice(0, 500) ? title : null;
     } finally {
-      if (mounted.current) setTitleLookup(null);
+      if (mounted.current) setTitleLookupLabel(undefined);
     }
   }
-  function refreshTitle(archives: boolean, setMissed: (missed: boolean) => void) {
+  function refreshTitle() {
     const url = detail?.content;
     if (detail?.type !== "url" || !url) return;
     const { id, title: observedTitle } = detail;
     const changed = "This link changed. Review it and choose Refresh title to try again.";
     void withMutation(async () => {
       try {
-        const title = await lookupTitle(url, archives);
+        const title = await lookupTitle(url);
         if (!mounted.current) return;
         if (!title || title === observedTitle) {
           // No conditional PATCH will check the snapshot on this path.
@@ -331,19 +331,14 @@ export function App({ onLogout }: { onLogout: () => void }) {
           if (!mounted.current) return;
           if (!latest || latest.id !== id || latest.type !== "url" ||
               latest.content !== url || latest.title !== observedTitle) {
-            setMissed(false);
             if (latest) setNotice(changed);
             return; // refresh reports any reload error or removed selection.
           }
-          setMissed(!title);
-          setNotice(title ? "Title already up to date." : archives
-            ? "No title found with archives enabled. Kept the saved title."
-            : "No title found. Kept the saved title.");
+          setNotice(title ? "Title already up to date." : "No title found. Kept the saved title.");
           return;
         }
         if (observedTitle?.trim() && observedTitle !== url.slice(0, 500) &&
             safeLink(observedTitle) !== url && !window.confirm(`Replace the saved title with “${title}”?`)) {
-          setMissed(false);
           setNotice("Kept the saved title.");
           return;
         }
@@ -355,13 +350,11 @@ export function App({ onLogout }: { onLogout: () => void }) {
         } catch (cause) {
           if (!(cause instanceof ApiResponseError) || (cause.status !== 404 && cause.status !== 409)) throw cause;
           if (!mounted.current) return;
-          setMissed(false);
           const latest = await refresh();
           if (mounted.current && latest) setNotice(changed);
           return;
         }
         if (!mounted.current) return;
-        setMissed(false);
         await refresh();
         if (mounted.current) setNotice("Title updated.");
       } catch (cause) {
@@ -491,7 +484,7 @@ export function App({ onLogout }: { onLogout: () => void }) {
       <div className="feedback px-4" role="status" aria-live="polite">
         {(busy || loading) && <Spinner />}
         {busy
-          ? titleLookup?.label ?? "Saving…"
+          ? titleLookupLabel ?? "Saving…"
           : loading
             ? items.length
               ? "Refreshing…"
@@ -599,13 +592,13 @@ export function App({ onLogout }: { onLogout: () => void }) {
           loading={loading}
           folders={folders}
           membershipCount={membershipCount}
-          titleLookup={titleLookup}
+          titleLookupLabel={titleLookupLabel}
           onClose={closeReader}
           onDirty={(value) => {
             dirty.current = value;
           }}
           onCancel={cancelEditor}
-          onSave={(data, image, archiveFallback) => {
+          onSave={(data, image) => {
             if (editor === "edit" && !Object.keys(data).length) {
               dirty.current = false;
               setEditor(null);
@@ -624,7 +617,7 @@ export function App({ onLogout }: { onLogout: () => void }) {
                   // A blocked/unavailable page must not prevent saving the link.
                   let title = (safeLink(data.content) ?? data.content).slice(0, 500);
                   try {
-                    title = await lookupTitle(data.content, archiveFallback) ?? title;
+                    title = await lookupTitle(data.content) ?? title;
                   } catch (cause) {
                     if (cause instanceof ApiResponseError && cause.status === 400) throw cause;
                     // Authentication and connectivity are still checked by the item save.
