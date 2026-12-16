@@ -3,7 +3,7 @@ import { AppHeader } from "./components/AppHeader.js";
 import { FolderSidebar } from "./components/FolderSidebar.js";
 import { ItemCollection } from "./components/ItemCollection.js";
 import { ReaderPane } from "./components/ReaderPane.js";
-import React, { useCallback, useEffect, useRef, useState } from "react";
+import React, { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import {
   useWebRoute,
   readRoute,
@@ -46,7 +46,14 @@ export function App({ onLogout }: { onLogout: () => void }) {
   const [error, setError] = useState("");
   const [loading, setLoading] = useState(true);
   const [busy, setBusy] = useState(false);
+  const [titleLookup, setTitleLookup] = useState<{ archives: boolean; label: string } | null>(null);
   const mutationInFlight = useRef(false);
+  const mounted = useRef(false);
+  useLayoutEffect(() => {
+    mounted.current = true;
+    // The session can remove the workspace while a title lookup is pending.
+    return () => { mounted.current = false; };
+  }, []);
   const [notice, setNotice] = useState("");
   const [allLayout, setAllLayout] = useLayoutPreference();
   const [sidebarOpen, setSidebarOpen] = useState(false);
@@ -137,7 +144,7 @@ export function App({ onLogout }: { onLogout: () => void }) {
             )
           : Promise.resolve(null),
       ]);
-      if (sequence.current !== token) return;
+      if (!mounted.current || sequence.current !== token) return;
       const missingFolder =
         folderId !== "" && !nextFolders.some((f) => f.id === folderId);
       const incompatible =
@@ -174,7 +181,8 @@ export function App({ onLogout }: { onLogout: () => void }) {
       setItems(nextItems.items);
       setLoadedPage({ folderId, archived, offset });
       setHasMore(nextItems.hasMore);
-      setDetail(missingFolder || incompatible ? null : nextDetail);
+      const visibleDetail = missingFolder || incompatible ? null : nextDetail;
+      setDetail(visibleDetail);
       if (missingFolder || incompatible) {
         const next = {
           ...route,
@@ -197,11 +205,12 @@ export function App({ onLogout }: { onLogout: () => void }) {
         );
       }
       setError("");
+      return visibleDetail;
     } catch (cause) {
-      if (sequence.current === token)
+      if (mounted.current && sequence.current === token)
         setError(cause instanceof Error ? cause.message : "Refresh failed");
     } finally {
-      if (sequence.current === token) setLoading(false);
+      if (mounted.current && sequence.current === token) setLoading(false);
     }
   }, [folderId, archived, offset, selected]);
   useEffect(() => {
@@ -268,26 +277,99 @@ export function App({ onLogout }: { onLogout: () => void }) {
     if (sidebarOpen)
       document.querySelector<HTMLElement>(".folder-link")?.focus();
   }, [sidebarOpen]);
-  async function mutate<T>(
-    action: () => Promise<T>,
-    after?: (result: T) => void,
-  ) {
-    if (mutationInFlight.current) return;
+  async function withMutation(action: () => Promise<void>) {
+    if (!mounted.current || mutationInFlight.current) return;
     mutationInFlight.current = true;
     setBusy(true);
     setError("");
     setNotice("");
     try {
-      const result = await action();
-      setNotice("Saved.");
-      await refresh();
-      after?.(result);
-    } catch (cause) {
-      setError(cause instanceof Error ? cause.message : "Save failed");
+      await action();
     } finally {
       mutationInFlight.current = false;
-      setBusy(false);
+      if (mounted.current) setBusy(false);
     }
+  }
+  function mutate<T>(action: () => Promise<T>, after?: (result: T) => void) {
+    return withMutation(async () => {
+      try {
+        const result = await action();
+        if (!mounted.current) return;
+        setNotice("Saved.");
+        await refresh();
+        if (mounted.current) after?.(result);
+      } catch (cause) {
+        if (mounted.current) setError(cause instanceof Error ? cause.message : "Save failed");
+      }
+    });
+  }
+  async function lookupTitle(url: string, archives = false) {
+    setTitleLookup({ archives, label: archives ? "Looking up title (archives enabled)…" : "Looking up title…" });
+    try {
+      const result = await request<{ title: string }>("/link-title", "POST", {
+        url, ...(archives ? { archiveFallback: true } : {}),
+      });
+      // The lookup API returns the normalized URL prefix when no title was found.
+      const title = typeof result.title === "string" ? result.title.slice(0, 500) : "";
+      return title.trim() && title !== (safeLink(url) ?? url).slice(0, 500) ? title : null;
+    } finally {
+      if (mounted.current) setTitleLookup(null);
+    }
+  }
+  function refreshTitle(archives: boolean, setMissed: (missed: boolean) => void) {
+    const url = detail?.content;
+    if (detail?.type !== "url" || !url) return;
+    const { id, title: observedTitle } = detail;
+    const changed = "This link changed. Review it and choose Refresh title to try again.";
+    void withMutation(async () => {
+      try {
+        const title = await lookupTitle(url, archives);
+        if (!mounted.current) return;
+        if (!title || title === observedTitle) {
+          // No conditional PATCH will check the snapshot on this path.
+          const latest = await refresh();
+          if (!mounted.current) return;
+          if (!latest || latest.id !== id || latest.type !== "url" ||
+              latest.content !== url || latest.title !== observedTitle) {
+            setMissed(false);
+            if (latest) setNotice(changed);
+            return; // refresh reports any reload error or removed selection.
+          }
+          setMissed(!title);
+          setNotice(title ? "Title already up to date." : archives
+            ? "No title found with archives enabled. Kept the saved title."
+            : "No title found. Kept the saved title.");
+          return;
+        }
+        if (observedTitle?.trim() && observedTitle !== url.slice(0, 500) &&
+            safeLink(observedTitle) !== url && !window.confirm(`Replace the saved title with “${title}”?`)) {
+          setMissed(false);
+          setNotice("Kept the saved title.");
+          return;
+        }
+        if (!mounted.current) return;
+        try {
+          await request(`/items/${encodeURIComponent(id)}`, "PATCH", {
+            title, ifLink: { url, title: observedTitle },
+          });
+        } catch (cause) {
+          if (!(cause instanceof ApiResponseError) || (cause.status !== 404 && cause.status !== 409)) throw cause;
+          if (!mounted.current) return;
+          setMissed(false);
+          const latest = await refresh();
+          if (mounted.current && latest) setNotice(changed);
+          return;
+        }
+        if (!mounted.current) return;
+        setMissed(false);
+        await refresh();
+        if (mounted.current) setNotice("Title updated.");
+      } catch (cause) {
+        if (!mounted.current) return;
+        const message = cause instanceof Error ? ` ${cause.message}` : "";
+        setNotice(`Couldn't refresh the title.${message} Try again.`);
+      }
+    });
   }
   function closeReader() {
     if (busy || !discard()) return;
@@ -409,7 +491,7 @@ export function App({ onLogout }: { onLogout: () => void }) {
       <div className="feedback px-4" role="status" aria-live="polite">
         {(busy || loading) && <Spinner />}
         {busy
-          ? "Saving…"
+          ? titleLookup?.label ?? "Saving…"
           : loading
             ? items.length
               ? "Refreshing…"
@@ -517,6 +599,7 @@ export function App({ onLogout }: { onLogout: () => void }) {
           loading={loading}
           folders={folders}
           membershipCount={membershipCount}
+          titleLookup={titleLookup}
           onClose={closeReader}
           onDirty={(value) => {
             dirty.current = value;
@@ -541,14 +624,12 @@ export function App({ onLogout }: { onLogout: () => void }) {
                   // A blocked/unavailable page must not prevent saving the link.
                   let title = (safeLink(data.content) ?? data.content).slice(0, 500);
                   try {
-                    const result = await request<{ title: string }>("/link-title", "POST", {
-                      url: data.content, ...(archiveFallback ? { archiveFallback: true } : {}),
-                    });
-                    if (typeof result.title === "string" && result.title.trim()) title = result.title.slice(0, 500);
+                    title = await lookupTitle(data.content, archiveFallback) ?? title;
                   } catch (cause) {
                     if (cause instanceof ApiResponseError && cause.status === 400) throw cause;
                     // Authentication and connectivity are still checked by the item save.
                   }
+                  if (!mounted.current) return;
                   data = { ...data, title };
                 }
                 return request<{ id: string }>(
@@ -563,6 +644,7 @@ export function App({ onLogout }: { onLogout: () => void }) {
                 );
               },
               (result) => {
+                if (!result) return;
                 dirty.current = false;
                 setEditor(null);
                 writeRoute({
@@ -573,6 +655,7 @@ export function App({ onLogout }: { onLogout: () => void }) {
               },
             );
           }}
+          onRefreshTitle={refreshTitle}
           onEdit={() => {
             if (!discard()) return;
             dirty.current = false;

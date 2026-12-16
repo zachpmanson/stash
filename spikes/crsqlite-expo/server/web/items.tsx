@@ -131,12 +131,14 @@ const itemTypes = { text: "Text", url: "Link", image: "Image" };
 export function ItemEditor({
   item,
   busy,
+  titleLookupLabel,
   onSave,
   onCancel,
   onDirty,
 }: {
   item: Item | null;
   busy: boolean;
+  titleLookupLabel?: string;
   onSave: (data: Record<string, string>, image?: ImageUpload, archiveFallback?: boolean) => void;
   onCancel: () => void;
   onDirty?: (dirty: boolean) => void;
@@ -278,7 +280,7 @@ export function ItemEditor({
         </>}
         <div className="actions">
           <Button type="submit" className="primary">
-            {busy ? "Saving…" : "Save item"}
+            {busy ? titleLookupLabel ?? "Saving…" : "Save item"}
           </Button>
           <Button type="button" onClick={() => { if (!busy) onCancel(); }}>
             Cancel

@@ -2,7 +2,8 @@ import React, { forwardRef, useId } from "react";
 import { Button as BaseButton } from "@base-ui/react/button";
 import { Tooltip } from "@base-ui/react/tooltip";
 
-export type ButtonProps = React.ButtonHTMLAttributes<HTMLButtonElement>;
+export type ButtonProps = React.ButtonHTMLAttributes<HTMLButtonElement> &
+  Pick<React.ComponentProps<typeof BaseButton>, "focusableWhenDisabled">;
 
 /** Base UI behavior with a native button: refs, forms and currentTarget stay native. */
 export const Button = forwardRef<HTMLButtonElement, ButtonProps>(

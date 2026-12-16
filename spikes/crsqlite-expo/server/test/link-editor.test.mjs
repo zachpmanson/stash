@@ -31,20 +31,35 @@ async function fixture(t, app = false, item = null) {
       state.items.push({ ...sample, ...JSON.parse(options.body) });
       return Response.json({ id: "link" });
     }
+    if (url === "/api/items/link" && options.method === "PATCH") {
+      const { title, ifLink } = JSON.parse(options.body);
+      const item = state.items[0];
+      if (!item) return Response.json({ error: "Not found" }, { status: 404 });
+      if (ifLink && (item.content !== ifLink.url || item.title !== ifLink.title))
+        return Response.json({ error: "This link changed" }, { status: 409 });
+      state.items[0] = { ...item, title };
+      return Response.json({ id: "link" });
+    }
     if (url === "/api/folders") return Response.json([]);
     if (url.startsWith("/api/items?")) return Response.json({ items: state.items, hasMore: false });
-    return Response.json(state.items[0]);
+    return state.items[0] ? Response.json(state.items[0]) : Response.json({ error: "Not found" }, { status: 404 });
   };
   let renderer;
   const editorProps = { item, busy: false, onSave: data => state.saved.push(data), onCancel: () => state.cancelled++ };
   await flush(() => { renderer = create(React.createElement(app ? App : ItemEditor, app ? {} : editorProps)); });
-  t.after(async () => { await flush(() => renderer.unmount()); Object.assign(globalThis, old); });
+  let mounted = true;
+  const unmount = async () => {
+    if (!mounted) return;
+    mounted = false;
+    await flush(() => renderer.unmount());
+  };
+  t.after(async () => { await unmount(); Object.assign(globalThis, old); });
   const button = label => renderer.root.findAllByType("button").find(n => n.props["aria-label"] === label || n.children.join("") === label);
   if (app) await flush(() => button("New item").props.onClick(clickEvent()));
   const editor = () => renderer.root.findByType(ItemEditor);
   const setType = type => flush(() => editor().findByType(Select.Root).props.onValueChange(type));
   const submit = fields => flush(() => editor().findByType("form").props.onSubmit(event(fields)));
-  return { state, renderer, button, editor, setType, submit, editorProps };
+  return { state, renderer, button, editor, setType, submit, editorProps, unmount };
 }
 
 test("new link has a required URL field, hides/disables title, preserves content/title drafts across modes and never submits stale title", async t => {
@@ -130,6 +145,7 @@ test("metadata waits within App mutation lock, ignores duplicate submits/cancel,
   const originalSubmit = h.editor().findByType("form").props.onSubmit;
   await flush(() => { originalSubmit(event(fields)); originalSubmit(event(fields)); });
   assert.equal(h.editor().props.busy, true);
+  assert.equal(h.button("Looking up title…").props.type, "submit");
   await flush(() => h.button("Cancel").props.onClick(clickEvent()));
   assert.equal(h.renderer.root.findAllByType(ItemEditor).length, 1);
   assert.equal(h.state.calls.filter(c => c.url === "/api/link-title").length, 1);
@@ -143,6 +159,113 @@ test("metadata waits within App mutation lock, ignores duplicate submits/cancel,
   await h.submit(fields);
   assert.equal(h.state.items.length, 1);
   assert.equal(h.renderer.root.findAllByType(ItemEditor).length, 0);
+});
+
+test("refresh keeps existing titles on lookup failure, no change or declined replacement", async t => {
+  const h = await fixture(t, true);
+  const url = "https://example.com/" + "x".repeat(500) + "?private";
+  await h.setType("url");
+  await h.submit({ type: "url", content: url });
+  const saved = h.state.title;
+  const refresh = () => flush(() => h.button("Refresh title").props.onClick(clickEvent()));
+  const prompts = [];
+  window.confirm = message => { prompts.push(message); return false; };
+  const status = () => h.renderer.root.findByProps({ role: "status" }).children.join("");
+  await refresh();
+  assert.match(status(), /Title already up to date/);
+  h.state.title = url.slice(0, 500);
+  await refresh();
+  assert.match(status(), /No title found/);
+  assert.equal(h.button("Retry with archives"), undefined);
+  h.state.failMetadata = true;
+  await refresh();
+  assert.match(status(), /Metadata unavailable.*Try again/);
+  h.state.failMetadata = false;
+  h.state.title = "New headline";
+  await refresh();
+  assert.equal(prompts.length, 1);
+  assert.match(prompts[0], /New headline/);
+  assert.equal(h.state.calls.some(c => c.method === "PATCH"), false);
+  assert.equal(h.renderer.root.findByType(ItemReader).props.item.title, saved);
+});
+
+test("refresh confirms a replacement and reloads a concurrent edit before a manual retry", async t => {
+  const h = await fixture(t, true);
+  const url = "https://example.com/article";
+  await h.setType("url");
+  await h.submit({ type: "url", content: url });
+  const saved = h.state.title;
+  const refresh = () => h.button("Refresh title").props.onClick(clickEvent());
+  const prompts = [];
+  window.confirm = message => { prompts.push(message); return true; };
+  h.state.calls.length = 0;
+  h.state.title = "New headline";
+  let release;
+  h.state.pending = new Promise(resolve => { release = resolve; });
+  await flush(() => { refresh(); refresh(); });
+  assert.equal(h.button("Looking up title…").props["aria-disabled"], true);
+  assert.deepEqual(h.state.calls.map(c => c.url), ["/api/link-title"]);
+  h.state.items[0] = { ...h.state.items[0], title: "Native edit" };
+  await flush(() => release());
+  assert.match(h.renderer.root.findByProps({ role: "status" }).children.join(""), /This link changed/);
+  assert.equal(h.renderer.root.findByType(ItemReader).props.item.title, "Native edit");
+  assert.ok(h.button("Refresh title"));
+  await flush(refresh);
+  assert.equal(prompts.length, 2);
+  assert.deepEqual(h.state.calls.filter(c => c.method === "PATCH").map(c => JSON.parse(c.body)), [
+    { title: "New headline", ifLink: { url, title: saved } },
+    { title: "New headline", ifLink: { url, title: "Native edit" } },
+  ]);
+  assert.equal(h.renderer.root.findByType(ItemReader).props.item.title, "New headline");
+});
+
+for (const creating of [false, true]) test(`workspace unmount prevents late ${creating ? "creation POST" : "saved-title confirmation and PATCH"}`, async t => {
+  const h = await fixture(t, true);
+  const fields = { type: "url", content: "https://example.com/article" };
+  await h.setType("url");
+  if (!creating) await h.submit(fields);
+  let confirmations = 0;
+  window.confirm = () => { confirmations++; return true; };
+  h.state.calls.length = 0;
+  h.state.title = "Late headline";
+  h.state.failMetadata = creating; // Also exercise the fallback after a failed lookup.
+  let release;
+  h.state.pending = new Promise(resolve => { release = resolve; });
+  if (creating) await h.submit(fields);
+  else await flush(() => h.button("Refresh title").props.onClick(clickEvent()));
+  assert.deepEqual(h.state.calls.map(c => c.url), ["/api/link-title"]);
+  // Cross-tab logout removes App from Session while the lookup is in progress.
+  await h.unmount();
+  await flush(release);
+  assert.equal(confirmations, 0);
+  assert.deepEqual(h.state.calls.map(c => c.url), ["/api/link-title"]);
+});
+
+for (const outcome of ["miss", "unchanged", "replacement"]) test(`refresh reloads the saved link after a concurrent ${outcome === "miss" ? "edit" : "deletion"} (${outcome})`, async t => {
+  const h = await fixture(t, true);
+  const url = "https://example.com/article";
+  await h.setType("url");
+  await h.submit({ type: "url", content: url });
+  h.state.calls.length = 0;
+  if (outcome === "miss") h.state.title = url;
+  if (outcome === "replacement") h.state.title = "New headline";
+  let release;
+  h.state.pending = new Promise(resolve => { release = resolve; });
+  await flush(() => h.button("Refresh title").props.onClick(clickEvent()));
+  if (outcome === "miss") h.state.items[0] = { ...h.state.items[0], title: "Native edit" };
+  else h.state.items = [];
+  await flush(release);
+  const status = h.renderer.root.findByProps({ role: "status" }).children.join("");
+  if (outcome === "miss") {
+    assert.match(status, /This link changed/);
+    assert.equal(h.renderer.root.findByType(ItemReader).props.item.title, "Native edit");
+  } else {
+    assert.match(status, /That item is no longer available/);
+    assert.equal(h.renderer.root.findAllByType(ItemReader).length, 0);
+  }
+  assert.equal(h.button("Retry with archives"), undefined);
+  assert.equal(h.state.calls.filter(c => c.method === "PATCH").length, outcome === "replacement" ? 1 : 0);
+  assert.ok(h.state.calls.some(c => c.url === "/api/items/link" && c.method === "GET"));
 });
 
 test("Cancel before Save performs no metadata request or item write", async t => {

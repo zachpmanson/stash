@@ -41,10 +41,11 @@
     @apply inline-flex items-center justify-center gap-2 rounded-control border border-line bg-surface px-2 py-1 text-sm text-ink;
     cursor: pointer;
   }
-  button:hover:not(:disabled) {
+  button:hover:not(:disabled, .link-title-action[aria-disabled="true"]) {
     @apply bg-raised border-accent;
   }
-  button:disabled {
+  button:disabled,
+  .link-title-action[aria-disabled="true"] {
     opacity: 0.5;
     cursor: not-allowed;
   }
